@@ -9,7 +9,8 @@ import time
 
 from .fmt import client_line, paint, render, unicode_ok, use_color
 from .identity import detect, hostname, project_dir
-from .store import HEARTBEAT_SECONDS, Store, Tailer, next_streak
+from .store import HEARTBEAT_SECONDS, Store, Tailer, is_addressed_to, next_streak
+from .term import TerminalTitle, chat_title
 from .util import CrosstalkError, check_name, now_iso, slug, tilde
 from .wake import loop_limit
 
@@ -64,7 +65,7 @@ def _merge_recent(store: Store, channels: list, n: int) -> list:
 
 
 class Chat:
-    def __init__(self, store: Store, channels: list, name: str | None = None):
+    def __init__(self, store: Store, channels: list, name: str | None = None, bell: bool = False):
         self.store = store
         self.ident = detect(name=name, config=store.config(), unique=True, role="user")
         self.channels = list(dict.fromkeys(channels))
@@ -77,6 +78,13 @@ class Chat:
         self.streaks: dict = {}
         self.paused_noted: set = set()
         self.present: dict = {}
+        # The terminal title names the session and counts messages from others that
+        # arrived since you last pressed Enter, with "@" if one of them was for you.
+        self.title = TerminalTitle(lock=self.out.lock)
+        self.ring = bell
+        self.count_lock = threading.Lock()
+        self.unseen = 0
+        self.mentioned = False
 
     # ---- registry -----------------------------------------------------------
 
@@ -114,6 +122,29 @@ class Chat:
     def _prompt(self) -> str:
         return f"#{self.current}> "
 
+    def _update_title(self) -> None:
+        with self.count_lock:
+            text = chat_title(self.current, self.unseen, self.mentioned)
+        self.title.set(text)
+
+    def _arrived(self, m: dict) -> None:
+        if m.get("from") == self.ident.id or m.get("type", "msg") != "msg":
+            return
+        mention = is_addressed_to(m, self.ident.id, self.ident.name)
+        with self.count_lock:
+            self.unseen += 1
+            self.mentioned = self.mentioned or mention
+        if mention and self.ring:
+            self.title.bell()
+        self._update_title()
+
+    def _seen(self) -> None:
+        with self.count_lock:
+            changed = self.unseen or self.mentioned
+            self.unseen, self.mentioned = 0, False
+        if changed:
+            self._update_title()
+
     # ---- background ---------------------------------------------------------
 
     def _add_channel(self, ch: str) -> None:
@@ -132,6 +163,7 @@ class Chat:
                     for m in t.poll():
                         self.streaks[ch] = next_streak(self.streaks.get(ch, 0), m)
                         self.show(m)
+                        self._arrived(m)
                         if self.streaks[ch] > loop_limit() and ch not in self.paused_noted:
                             self.paused_noted.add(ch)
                             self.note(f"-- #{ch}: {loop_limit()} agent messages in a row without you; agents no "
@@ -219,6 +251,7 @@ class Chat:
             self._add_channel(ch)
             self.current = ch
             self._save()
+            self._update_title()
             self.note(f"-- now talking in #{ch}")
         elif cmd == "join":
             names = [self._channel(x) for x in rest.replace(",", " ").split()]
@@ -228,6 +261,7 @@ class Chat:
                 self._add_channel(ch)
             self.current = names[0]
             self._save()
+            self._update_title()
             for m in _merge_recent(self.store, names, 10):
                 self.show(m)
             self.note(f"-- joined {', '.join('#' + c for c in names)}; talking in #{self.current}")
@@ -241,6 +275,7 @@ class Chat:
                 if self.current == ch:
                     self.current = self.channels[0]
                 self._save()
+                self._update_title()
             self.note(f"-- left #{ch}; talking in #{self.current}")
         elif cmd in ("channels", "ls", "list"):
             for ch in self.store.channel_names():
@@ -277,6 +312,7 @@ class Chat:
         for ch in list(self.channels):
             self._add_channel(ch)
         self._save()
+        self._update_title()
         others = ", ".join("#" + c for c in self.channels[1:])
         self.note(f"crosstalk chat as {self.ident.id} in #{self.current}"
                   + (f" (also following {others})" if others else "") + ". /help for commands, Ctrl-D to leave.")
@@ -302,11 +338,13 @@ class Chat:
                     print()
                     break
                 self.out.prompt = ""  # no prompt on screen while a command runs
+                self._seen()  # pressing Enter counts as having looked
                 if not self.handle(line):
                     break
         finally:
             self.out.prompt = ""
             self.stop.set()
+            self.title.restore()
             try:
                 self._save()
             except Exception:
@@ -326,6 +364,8 @@ def run_tail(store: Store, channels: list, *, follow_all: bool = False, recent: 
     tailers = {ch: Tailer(store, ch) for ch in names}
     label = "all channels" if follow_all else ", ".join("#" + c for c in names)
     print(paint(f"-- following {label}; Ctrl-C to stop", 2, color), flush=True)
+    title = TerminalTitle()
+    title.set("crosstalk tail " + ("(all)" if follow_all else " ".join("#" + c for c in names)))
     last_scan = time.time()
     try:
         while True:
@@ -340,3 +380,5 @@ def run_tail(store: Store, channels: list, *, follow_all: bool = False, recent: 
                     print(render(m, color=color, show_channel=show_channel, uni=uni), flush=True)
     except KeyboardInterrupt:
         return 0
+    finally:
+        title.restore()

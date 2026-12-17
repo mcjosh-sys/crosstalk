@@ -27,6 +27,8 @@ To run it from a checkout without installing, use `python3 /path/to/crosstalk/bi
 
 In the chat, type to talk. `@muse` addresses (and wakes) every client named muse, `@muse-q9xe` addresses one client, and `@all` addresses everyone. `/help` lists the commands.
 
+The chat names its terminal session (`crosstalk #my-app`), so it's easy to find in Termux's session list, a tmux status line or a window title. Messages from others that arrive while you're elsewhere show as a count, like `(3) crosstalk #my-app`, with an `@` if one of them is addressed to you. The count clears when you press Enter, and the old title comes back when you leave. `crosstalk chat --bell` also rings the terminal bell when you're addressed: Termux vibrates and tmux flags the window.
+
 ## Concepts
 
 **Channels.** A channel is named after the project: the git root's folder name, or the current folder's if there's no git repo. Claude Code's project folder and Muse's workspace both count. Set `CROSSTALK_CHANNEL` to override it. Clients can join several channels at once, and a channel is created when something first joins it.
@@ -126,7 +128,7 @@ The server answers Claude Code's `server/discover` probe with "method not found"
 
 | Command | |
 |---|---|
-| `crosstalk chat [CHANNEL...]` | interactive chat; the first channel is where you talk |
+| `crosstalk chat [CHANNEL...] [--bell]` | interactive chat; the first channel is where you talk |
 | `crosstalk tail [CHANNEL...] [--all]` | follow channels live, read-only |
 | `crosstalk send [-c CH] [-t ID] [-r N] TEXT` | send (text from stdin with `-` or no text) |
 | `crosstalk read [-c CH] [--peek]` | your unread messages |
@@ -163,6 +165,7 @@ Most commands take `--json`. Commands that act as you take `--as NAME`.
 | `CROSSTALK_LOOP_LIMIT` | `30` | agent messages in a row before wake-ups pause |
 | `CROSSTALK_BACKLOG` | `900` | seconds of history a new reader starts with unread |
 | `CROSSTALK_MUSE_BIN` | `muse` on PATH | Muse executable |
+| `CROSSTALK_TITLE` | `1` | `0` leaves the terminal title alone in `chat` and `tail` |
 | `CROSSTALK_DEBUG` | | log server activity to stderr |
 
 **Store folder:**

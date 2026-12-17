@@ -179,7 +179,7 @@ def cmd_chat(store: Store, args) -> int:
     chans = [_channel(c) for c in args.channels] or [default_channel()]
     if not sys.stdin.isatty():
         raise CrosstalkError("chat needs a terminal; use send/read/tail from scripts")
-    return Chat(store, chans, name=args.name).run()
+    return Chat(store, chans, name=args.name, bell=args.bell).run()
 
 
 def cmd_who(store: Store, args) -> int:
@@ -425,6 +425,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("chat", help="talk in channels interactively")
     s.add_argument("channels", nargs="*", help="channels to join; the first is where you talk")
     s.add_argument("--name", help="display name for this chat")
+    s.add_argument("--bell", action="store_true",
+                   help="ring the terminal bell when a message is addressed to you (Termux vibrates)")
     s.set_defaults(func=cmd_chat)
 
     s = sub.add_parser("who", parents=[who_as, js], help="list connected clients")
