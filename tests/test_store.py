@@ -1,0 +1,140 @@
+import json
+import multiprocessing
+import os
+import time
+import unittest
+
+from helpers import TempHome
+
+from crosstalk.store import Store, Tailer, extract_mentions, next_streak
+from crosstalk.util import CrosstalkError
+
+A = {"id": "alice-aaaa", "name": "alice", "role": "user"}
+B = {"id": "bot-bbbb", "name": "bot", "role": "agent"}
+
+
+def _writer(home, n, tag):
+    store = Store(home)
+    for i in range(n):
+        store.post("race", {"id": f"w{tag}-xxxx", "name": f"w{tag}", "role": "agent"}, f"{tag}:{i}")
+
+
+class StoreTests(TempHome):
+    def test_ids_count_up_per_channel(self):
+        s = Store()
+        self.assertEqual(s.post("one", A, "a")["id"], 1)
+        self.assertEqual(s.post("one", A, "b")["id"], 2)
+        self.assertEqual(s.post("two", A, "c")["id"], 1)
+        self.assertEqual([m["body"] for m in s.messages("one")], ["a", "b"])
+        self.assertEqual(s.channel_names(), ["one", "two"])
+
+    def test_concurrent_writers_get_unique_gapless_ids(self):
+        ctx = multiprocessing.get_context("spawn")
+        procs = [ctx.Process(target=_writer, args=(self.home, 40, t)) for t in range(6)]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(60)
+            self.assertEqual(p.exitcode, 0)
+        ids = [m["id"] for m in Store().messages("race")]
+        self.assertEqual(ids, list(range(1, 241)))
+
+    def test_recovers_from_a_torn_last_line(self):
+        s = Store()
+        s.post("ch", A, "first")
+        with open(s.channel_dir("ch") / "log.jsonl", "ab") as f:
+            f.write(b'{"id": 2, "body": "half')
+        m = s.post("ch", A, "after crash")
+        self.assertEqual(m["id"], 2)
+        self.assertEqual([x["body"] for x in s.messages("ch")], ["first", "after crash"])
+
+    def test_validation(self):
+        s = Store()
+        with self.assertRaises(CrosstalkError):
+            s.post("ch", A, "   ")
+        with self.assertRaises(CrosstalkError):
+            s.post("../etc", A, "x")
+        with self.assertRaises(CrosstalkError):
+            s.post("ch", A, "x" * (64 * 1024 + 1))
+        with self.assertRaises(CrosstalkError):
+            s.post("ch", A, "x", to=["bad name!"])
+
+    def test_mentions_and_recipients(self):
+        self.assertEqual(extract_mentions("hi @Muse-q9xe and @claude. mail a@b.com"), ["muse-q9xe", "claude"])
+        m = Store().post("ch", A, "ping @claude", to=["@muse", "bot-bbbb,muse"])
+        self.assertEqual(m["to"], ["muse", "bot-bbbb", "claude"])
+
+    def test_unread_and_cursor(self):
+        s = Store()
+        s.post("ch", A, "one")
+        s.post("ch", B, "mine")
+        s.post("ch", A, "two")
+        unread = s.unread(B["id"], ["ch"])
+        self.assertEqual([m["body"] for m in unread], ["one", "two"])
+        s.mark_read(B["id"], unread[:1])
+        self.assertEqual([m["body"] for m in s.unread(B["id"], ["ch"])], ["two"])
+        s.set_cursor("ch", B["id"], 1)  # never moves backwards
+        self.assertEqual(s.get_cursor("ch", B["id"]), 1)
+        s.mark_read(B["id"], unread)
+        self.assertEqual(s.unread(B["id"], ["ch"]), [])
+
+    def test_new_reader_skips_old_backlog(self):
+        s = Store()
+        s.post("ch", A, "old")
+        log = s.channel_dir("ch") / "log.jsonl"
+        lines = [json.loads(x) for x in log.read_text().splitlines()]
+        lines[0]["ts"] = "2000-01-01T00:00:00.000Z"
+        log.write_text("".join(json.dumps(x) + "\n" for x in lines))
+        s.post("ch", A, "recent")
+        self.assertEqual([m["body"] for m in s.unread("new-cccc", ["ch"])], ["recent"])
+
+    def test_clear_keeps_numbering_and_tailer_follows(self):
+        s = Store()
+        for i in range(3):
+            s.post("ch", A, f"m{i}")
+        t = Tailer(s, "ch")
+        self.assertEqual(t.poll(), [])
+        self.assertEqual(s.clear("ch"), 3)
+        self.assertEqual(s.messages("ch"), [])
+        self.assertEqual(s.post("ch", A, "after")["id"], 4)
+        self.assertEqual([m["body"] for m in t.poll()], ["after"])
+        self.assertTrue(any((s.channel_dir("ch") / "archive").iterdir()))
+
+    def test_history_and_get_message(self):
+        s = Store()
+        for i in range(1, 6):
+            s.post("ch", A, f"m{i}")
+        self.assertEqual([m["id"] for m in s.history("ch", limit=2)], [4, 5])
+        self.assertEqual([m["id"] for m in s.history("ch", limit=2, before=3)], [1, 2])
+        self.assertEqual(s.get_message("ch", 3)["body"], "m3")
+        self.assertIsNone(s.get_message("ch", 9))
+
+    def test_clients_online_and_prune(self):
+        s = Store()
+        now = time.time()
+        s.save_client({"id": "on-aaaa", "name": "on", "connected": True, "last_seen": now})
+        s.save_client({"id": "stale-aaaa", "name": "stale", "connected": True, "last_seen": now - 120})
+        s.save_client({"id": "gone-aaaa", "name": "gone", "connected": False, "last_seen": now - 30 * 86400})
+        online = {c["id"]: c["online"] for c in s.clients()}
+        self.assertEqual(online, {"gone-aaaa": False, "on-aaaa": True, "stale-aaaa": False})
+        self.assertEqual(s.prune(7), ["gone-aaaa"])
+
+    def test_agent_streak(self):
+        s = Store()
+        for _ in range(3):
+            s.post("ch", B, "agent talk")
+        self.assertEqual(s.agent_streak("ch"), 3)
+        s.post("ch", A, "human")
+        self.assertEqual(s.agent_streak("ch"), 0)
+        self.assertEqual(next_streak(5, {"type": "resume"}), 0)
+
+    def test_store_folder_is_private(self):
+        if os.name != "posix":
+            self.skipTest("POSIX permissions")
+        sub = os.path.join(self.home, "fresh")
+        Store(sub)
+        self.assertEqual(os.stat(sub).st_mode & 0o777, 0o700)
+
+
+if __name__ == "__main__":
+    unittest.main()

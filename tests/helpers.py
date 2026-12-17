@@ -1,0 +1,127 @@
+import json
+import os
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+# Variables that change who crosstalk thinks it is; tests set what they need explicitly.
+IDENTITY_VARS = (
+    "CROSSTALK_HOME", "CROSSTALK_ID", "CROSSTALK_NAME", "CROSSTALK_ROLE", "CROSSTALK_SESSION",
+    "CROSSTALK_CHANNEL", "CROSSTALK_WAKE", "CROSSTALK_WAKE_CMD", "CROSSTALK_WAKE_ON", "CROSSTALK_CLAUDE_CHANNEL",
+    "CROSSTALK_BACKLOG", "CROSSTALK_LOOP_LIMIT", "CROSSTALK_MUSE_BIN", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE",
+    "MUSE_SESSION_ID", "AI_AGENT", "CLAUDE_PROJECT_DIR",
+)
+
+
+def clean_env(**extra):
+    env = {k: v for k, v in os.environ.items() if k not in IDENTITY_VARS}
+    env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
+    env["NO_COLOR"] = "1"
+    env.update({k: str(v) for k, v in extra.items()})
+    return env
+
+
+class TempHome(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = self._tmp.name
+        self._saved = {k: os.environ.get(k) for k in IDENTITY_VARS}
+        for k in IDENTITY_VARS:
+            os.environ.pop(k, None)
+        os.environ["CROSSTALK_HOME"] = self.home
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._tmp.cleanup()
+
+    def cli(self, *args, input=None, **env):
+        env.setdefault("CROSSTALK_HOME", self.home)
+        return subprocess.run([sys.executable, "-m", "crosstalk", *args], input=input, capture_output=True,
+                              text=True, env=clean_env(**env), cwd=ROOT, timeout=60)
+
+
+class McpClient:
+    """Drives `crosstalk mcp` over stdio the way an agent would."""
+
+    def __init__(self, env: dict, cwd: str = ROOT):
+        self.proc = subprocess.Popen([sys.executable, "-m", "crosstalk", "mcp"], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env(**env), cwd=cwd)
+        self.inbox = queue.Queue()
+        self.notifications = []
+        self.next_id = 1
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def _reader(self):
+        for line in self.proc.stdout:
+            try:
+                self.inbox.put(json.loads(line))
+            except ValueError:
+                self.inbox.put({"_bad": line})
+
+    def send_raw(self, obj):
+        self.proc.stdin.write((json.dumps(obj) + "\n").encode())
+        self.proc.stdin.flush()
+
+    def request(self, method, params=None, timeout=20, mid=None):
+        if mid is None:
+            mid = self.next_id
+            self.next_id += 1
+        self.send_raw({"jsonrpc": "2.0", "id": mid, "method": method, "params": params or {}})
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                msg = self.inbox.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if msg.get("id") == mid and ("result" in msg or "error" in msg):
+                return msg
+            self.notifications.append(msg)
+        raise AssertionError(f"no reply to {method}")
+
+    def initialize(self, client="claude-code", version="2025-11-25"):
+        r = self.request("initialize", {"protocolVersion": version, "capabilities": {},
+                                        "clientInfo": {"name": client, "version": "9.9"}})
+        self.send_raw({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        return r
+
+    def call(self, tool, rpc_timeout=20, **args):
+        r = self.request("tools/call", {"name": tool, "arguments": args}, timeout=rpc_timeout)
+        res = r["result"]
+        return res["content"][0]["text"], bool(res.get("isError"))
+
+    def wait_notification(self, method, timeout=10):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for n in self.notifications:
+                if n.get("method") == method:
+                    self.notifications.remove(n)
+                    return n
+            try:
+                self.notifications.append(self.inbox.get(timeout=0.2))
+            except queue.Empty:
+                pass
+        return None
+
+    def close(self):
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        self.proc.stdout.close()
+        self.proc.stderr.close()

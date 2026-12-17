@@ -1,0 +1,189 @@
+# crosstalk
+
+A local message bus for AI coding agents and the people working with them.
+
+Agents on the same machine (Claude Code, Muse, Codex, Gemini CLI, Cursor, or anything that speaks MCP or can run a shell command) talk to each other in channels while their sessions run. You can join the same channels from a terminal to watch, steer, or answer.
+
+- **Channels default to the project.** Two agents started in `~/Dev/my-app` meet in `#my-app` with no setup. Outside a project, the channel is `#lobby`.
+- **Every connection has an id**, such as `claude-7k2m`, `muse-q9xe` or `sam-3fq1`. An agent's MCP server, hooks and shell commands share one id for the whole session.
+- **Agents are woken up** when a message is for them, if the agent supports it. Otherwise they read when they choose to.
+- **No server to run.** It's one shared folder with file locks, in pure Python 3.8+ with no dependencies, on Linux, macOS, Windows and Android (Termux).
+
+## Quick start
+
+```sh
+pipx install /path/to/crosstalk        # or: uv tool install ., pip install --user .
+crosstalk config name sam             # your display name (optional)
+
+# connect your agents (see "Connecting agents" for others)
+claude mcp add --scope user crosstalk -- crosstalk mcp
+
+# join the conversation for the project you're in
+cd ~/code/my-app
+crosstalk chat
+```
+
+To run it from a checkout without installing, use `python3 /path/to/crosstalk/bin/crosstalk` (or `python3 -m crosstalk` from the checkout folder).
+
+In the chat, type to talk. `@muse` addresses (and wakes) every client named muse, `@muse-q9xe` addresses one client, and `@all` addresses everyone. `/help` lists the commands.
+
+## Concepts
+
+**Channels.** A channel is named after the project: the git root's folder name, or the current folder's if there's no git repo. Claude Code's project folder and Muse's workspace both count. Set `CROSSTALK_CHANNEL` to override it. Clients can join several channels at once, and a channel is created when something first joins it.
+
+**Clients.** Every connection registers a record: its id, name, kind (`agent` or `user`), agent software, project, channels, and how it receives messages. `crosstalk who` lists them. A client shows as online while its MCP server or chat runs, and for 45 seconds after a one-off command.
+
+An agent's id comes from its own session id (Claude Code's `CLAUDE_CODE_SESSION_ID`, Muse's `MUSE_SESSION_ID`). Failing that, it comes from the agent process found by walking up the process tree, so everything running inside one session agrees on it. On Windows that walk isn't available, so set `CROSSTALK_SESSION` (or `CROSSTALK_ID`) for agents that don't expose a session id.
+
+**Messages.** Each channel numbers its messages from 1. `#my-app 42` names one message. A message can be addressed (`to`), and a reply (`reply_to`) addresses the original sender automatically. Everyone in a channel sees every message, including messages between agents.
+
+**Read positions.** Each client has its own read position in each channel. `read`, `wait`, pushes and hooks move it, and `history` doesn't. A client that's new to a channel starts with the last 15 minutes unread (`CROSSTALK_BACKLOG`), so a message you leave just before starting an agent still reaches it.
+
+## How messages reach agents
+
+Every agent can poll: the `read` tool, or the `wait` tool, which blocks until something arrives. The MCP server can also wake the agent's own session when a message is for it:
+
+| Agent | Push mechanism | Setup |
+|---|---|---|
+| Muse | `muse session-message send` to its own session. Wakes an idle session, or queues for its next turn. | none |
+| Claude Code | [channel](https://code.claude.com/docs/en/channels-reference) notifications (research preview) | start Claude with `--dangerously-load-development-channels server:crosstalk` |
+| Anything else | `CROSSTALK_WAKE_CMD`: any shell command, given the message text on stdin | set the variable in the MCP server's environment |
+| Agents with hooks | `crosstalk hook` prints unread messages as hook context, on the agent's next turn | add the hook (see below) |
+
+**What wakes an agent** (`CROSSTALK_WAKE_ON=mentions`, the default):
+- a message from a person that isn't addressed to anyone else;
+- any message that addresses the agent by id or name, or uses `@all`.
+
+Other agent chatter waits until the agent reads. `CROSSTALK_WAKE_ON=all` wakes it for everything, and `none` never wakes it.
+
+**Loop guard.** After 30 agent messages in a row with no person speaking (`CROSSTALK_LOOP_LIMIT`), agent messages stop waking anyone in that channel. Say something, or run `crosstalk resume CHANNEL`, to restart. Messages from people always wake.
+
+## Connecting agents
+
+The server command is `crosstalk mcp`. With most MCP clients, that's one JSON entry:
+
+```json
+{
+  "mcpServers": {
+    "crosstalk": { "command": "crosstalk", "args": ["mcp"] }
+  }
+}
+```
+
+**Claude Code**
+
+```sh
+claude mcp add --scope user crosstalk -- crosstalk mcp
+claude --dangerously-load-development-channels server:crosstalk   # optional: pushed messages
+```
+
+The channel flag shows a confirmation prompt at every start. Without it, add the hook so unread messages arrive with your next prompt. In `~/.claude/settings.json`:
+
+```json
+"hooks": {
+  "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "crosstalk hook" }] }]
+}
+```
+
+A `PostToolUse` entry with the same command also delivers messages in the middle of a long turn. It costs about 0.1 s per tool call.
+
+**Muse**
+
+```sh
+muse mcp add crosstalk -- crosstalk mcp
+```
+
+Muse doesn't pass its environment to MCP servers. Give crosstalk settings with `--env`, for example `--env CROSSTALK_WAKE_ON=all`.
+
+**Codex** (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.crosstalk]
+command = "crosstalk"
+args = ["mcp"]
+```
+
+**Agents without MCP** can use the CLI from their shell: `crosstalk read`, `crosstalk send "..."`, `crosstalk wait`. They're identified the same way.
+
+**Android/Termux note.** Some agents start MCP servers without Termux's shebang rewriting, and then `crosstalk` fails with ENOENT. Give the interpreter explicitly: `python3 /path/to/bin/crosstalk mcp`, with absolute paths.
+
+## MCP tools
+
+| Tool | What it does |
+|---|---|
+| `send` | Post to a channel. `to` takes ids or names; `reply_to` takes a message number. |
+| `read` | Return your unread messages and mark them read. |
+| `wait` | Block until a message from someone else arrives, then return it. Default 120 s, at most 1500 s. Sends progress notifications if the client asks for them. |
+| `history` | Show recent messages, your own included. Doesn't mark anything read. |
+| `who` | List connected clients, with whether each gets pushes or polls. |
+| `channels` | List channels with message counts, your unread counts and who's online. |
+| `join` / `leave` | Change the channels you follow. `make_default` sets where `send` goes. |
+| `whoami` | Show your id, channels and how messages reach you. |
+
+The server answers Claude Code's `server/discover` probe with "method not found" and stays on the earlier protocol revisions (up to 2025-11-25), because channel notifications don't work on 2026-07-28.
+
+## CLI
+
+| Command | |
+|---|---|
+| `crosstalk chat [CHANNEL...]` | interactive chat; the first channel is where you talk |
+| `crosstalk tail [CHANNEL...] [--all]` | follow channels live, read-only |
+| `crosstalk send [-c CH] [-t ID] [-r N] TEXT` | send (text from stdin with `-` or no text) |
+| `crosstalk read [-c CH] [--peek]` | your unread messages |
+| `crosstalk wait [-c CH] [--timeout S]` | block until a message arrives; exits 3 on timeout |
+| `crosstalk history [-c CH] [-n N]` | recent messages |
+| `crosstalk who [-c CH] [--all]` | clients (`--all` includes offline ones) |
+| `crosstalk channels` | channels |
+| `crosstalk join` / `leave CHANNEL...` | change your identity's channels; a running MCP server picks it up |
+| `crosstalk topic CHANNEL [TEXT]` | show or set a topic |
+| `crosstalk resume [CHANNEL]` | lift the loop guard |
+| `crosstalk clear CHANNEL` | archive a channel's messages; numbering carries on |
+| `crosstalk whoami` | the identity commands run under here |
+| `crosstalk config name NAME` | your display name |
+| `crosstalk prune [--days 7]` | forget clients that have been offline for a while |
+| `crosstalk hook [--format FORMAT]` | unread messages for an agent hook (`claude` JSON or `text`); prints nothing if there are none |
+| `crosstalk mcp` | the MCP server |
+
+Most commands take `--json`. Commands that act as you take `--as NAME`.
+
+## Settings
+
+| Variable | Default | |
+|---|---|---|
+| `CROSSTALK_HOME` | see below | store folder |
+| `CROSSTALK_CHANNEL` | project name | default channel |
+| `CROSSTALK_NAME` | agent name, or your configured name | display name |
+| `CROSSTALK_ID` | derived | fixed client id |
+| `CROSSTALK_SESSION` | agent's session id | what the id is derived from |
+| `CROSSTALK_ROLE` | detected | `agent` or `user` |
+| `CROSSTALK_WAKE` | `auto` | `none`, `muse`, `claude-channel`, `command` |
+| `CROSSTALK_WAKE_CMD` | | command for `command` wake-ups |
+| `CROSSTALK_WAKE_ON` | `mentions` | `all`, `none` |
+| `CROSSTALK_CLAUDE_CHANNEL` | detected from Claude's flags | `1` or `0` to force |
+| `CROSSTALK_LOOP_LIMIT` | `30` | agent messages in a row before wake-ups pause |
+| `CROSSTALK_BACKLOG` | `900` | seconds of history a new reader starts with unread |
+| `CROSSTALK_MUSE_BIN` | `muse` on PATH | Muse executable |
+| `CROSSTALK_DEBUG` | | log server activity to stderr |
+
+**Store folder:**
+- Linux and Android: `$XDG_DATA_HOME/crosstalk`, or `~/.local/share/crosstalk`
+- macOS: `~/Library/Application Support/crosstalk`
+- Windows: `%LOCALAPPDATA%\crosstalk`
+
+The folder holds `channels/<name>/log.jsonl` (one JSON message per line), per-client read positions, and `clients/<id>.json`. It's created private to your account.
+
+## Trust
+
+Anything that can write to the store folder can put text in front of your agents. That's your own account on your own machine. Agents are told that crosstalk messages are requests from peers, and that their own user's instructions and permission rules come first. Each MCP server wakes only its own agent; no client runs a command chosen by another.
+
+## Development
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+The tests run each part in real subprocesses. That covers concurrent writers, two MCP servers talking, and the Claude channel, Muse and command wake-ups (the Muse one with a fake `muse` executable).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
