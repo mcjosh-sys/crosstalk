@@ -183,12 +183,16 @@ def cmd_chat(store: Store, args) -> int:
 
 
 def cmd_web(store: Store, args) -> int:
-    from .web import DEFAULT_PORT, serve_web
+    from .web import DEFAULT_PORT, ask_password, serve_web, set_password
 
+    if args.set_password:
+        set_password(store, ask_password())
+        print("web password set; browsers signed in with the old one have to sign in again")
+        return 0
     chans = [_channel(c) for c in args.channels]
     port = DEFAULT_PORT if args.port is None else args.port
     return serve_web(store, chans, host=args.host, port=port, name=args.name,
-                     new_token=args.new_token, open_browser=args.open, bell=args.bell)
+                     open_browser=args.open, bell=args.bell)
 
 
 def cmd_who(store: Store, args) -> int:
@@ -444,7 +448,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="address to listen on (default 127.0.0.1: this device only)")
     s.add_argument("--port", type=int, help="port (default 7600)")
     s.add_argument("--name", help="display name for the page")
-    s.add_argument("--new-token", action="store_true", help="replace the access token; old links stop working")
+    s.add_argument("--set-password", action="store_true",
+                   help="set the page's password and exit (typed twice, or one line on stdin); "
+                        "signs every browser out")
     s.add_argument("--open", action="store_true", help="open the page in a browser")
     s.add_argument("--bell", action="store_true",
                    help="ring the terminal bell when a message is addressed to you (Termux vibrates)")

@@ -139,6 +139,7 @@ textarea:focus { border-color: var(--accent); }
   background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 10px; box-shadow: var(--shadow);
 }
 .locked { padding: 32px 16px; max-width: 480px; margin: 0 auto; }
+.locked a.pill { display: inline-block; color: inherit; text-decoration: none; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 [hidden] { display: none !important; }
 @media (prefers-reduced-motion: no-preference) { .log { scroll-behavior: auto; } }
@@ -177,6 +178,7 @@ textarea:focus { border-color: var(--accent); }
     <div class="actions">
       <button id="joinBtn" class="pill" type="button">Open a channel</button>
       <button id="leaveBtn" class="pill" type="button">Leave</button>
+      <button id="signOutBtn" class="pill" type="button">Sign out</button>
       <button id="closeSheet" class="pill" type="button">Close</button>
     </div>
   </div>
@@ -235,8 +237,11 @@ function lockOut() {
   const app = $("app");
   app.replaceChildren();
   const box = el("div", "locked");
-  box.append(el("h2", null, "This link has stopped working"));
-  box.append(el("p", null, "Run crosstalk web again and open the link it prints. (The access token may have been replaced with --new-token.)"));
+  box.append(el("h2", null, "You're signed out"));
+  box.append(el("p", null, "The sign-in ran out, or the password was changed with crosstalk web --set-password."));
+  const again = el("a", "pill", "Sign in again");
+  again.href = "/";
+  box.append(again);
   app.append(box);
 }
 async function api(path, body) {
@@ -600,7 +605,7 @@ function connect() {
   es.onerror = () => {
     setConn(es.readyState === EventSource.CLOSED ? "bad" : "warn", "reconnecting");
     if (es.readyState === EventSource.CLOSED) {
-      // The browser gave up, maybe because the token no longer works: check, then retry.
+      // The browser gave up, maybe because the sign-in no longer works: check, then retry.
       api("/api/state").then(() => setTimeout(connect, 2000), () => setTimeout(connect, 5000));
     }
   };
@@ -770,6 +775,11 @@ async function leave() {
   }
 }
 
+async function signOut() {
+  try { await api("/api/logout", {}); } catch (e) { /* signed out already */ }
+  location.replace("/");
+}
+
 // ---- wiring ----------------------------------------------------------------
 
 $("sendBtn").addEventListener("click", send);
@@ -798,6 +808,7 @@ $("closeSheet").addEventListener("click", closeSheet);
 $("scrim").addEventListener("click", (e) => { if (e.target === $("scrim")) closeSheet(); });
 $("joinBtn").addEventListener("click", joinPrompt);
 $("leaveBtn").addEventListener("click", leave);
+$("signOutBtn").addEventListener("click", signOut);
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeSheet(); });
 document.addEventListener("visibilitychange", () => { if (visible() && atBottom()) scheduleRead(); });
 window.addEventListener("resize", () => { if (atBottom()) scrollBottom(); });

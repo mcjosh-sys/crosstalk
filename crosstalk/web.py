@@ -1,8 +1,9 @@
 """`crosstalk web`: a small local web page for reading and replying from a browser.
 
 It uses only the standard library. By default it listens on 127.0.0.1, so only this
-device can reach it, and every request needs a token. The link it prints carries the
-token once; the page then keeps it in a cookie. New messages stream to the page over
+device can reach it. The page asks for a password, set with `crosstalk web
+--set-password` and kept as a salted hash in the store; signing in gives the browser a
+signed session cookie that every request needs. New messages stream to the page over
 server-sent events.
 
 The page is its own client (via "web") with its own read positions. It counts as
@@ -12,7 +13,10 @@ messages the page hasn't shown as read yet, like `crosstalk chat` does.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
+import html
 import json
 import os
 import secrets
@@ -23,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -42,35 +47,187 @@ STATE_SECONDS = 10.0
 TITLE_SECONDS = 1.0
 HISTORY_LIMIT = 50
 LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
-
-
-def load_token(store: Store, new: bool = False) -> str:
-    """The access token, kept in the store so links and bookmarks survive restarts."""
-    path = store.root / "web.json"
-    data = read_json(path, {}) or {}
-    token = data.get("token") if isinstance(data, dict) else None
-    if new or not isinstance(token, str) or len(token) < 16:
-        token = secrets.token_urlsafe(24)
-        write_json_atomic(path, {"token": token})
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-    return token
+MIN_PASSWORD = 8
+MAX_LOGIN_REQUEST = 4096
+SESSION_SECONDS = 30 * 24 * 3600  # a sign-in lasts this long, renewed while the page is used
+LOGIN_ATTEMPTS = 5  # wrong passwords allowed from one address...
+LOGIN_WINDOW = 300  # ...in this many seconds
+SCRYPT_MAXMEM = 64 * 1024 * 1024
 
 
 def is_loopback(host: str) -> bool:
     return host in LOOPBACK_NAMES or host.startswith("127.")
 
 
+# ---- password and sessions ---------------------------------------------------
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _unb64(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _derive(password: str, rec: dict, salt: bytes, size: int) -> bytes:
+    pw = unicodedata.normalize("NFC", password).encode("utf-8")
+    if rec.get("scheme") == "scrypt":
+        return hashlib.scrypt(pw, salt=salt, n=int(rec["n"]), r=int(rec["r"]), p=int(rec["p"]),
+                              maxmem=SCRYPT_MAXMEM, dklen=size)
+    if rec.get("scheme") == "pbkdf2-sha256":
+        return hashlib.pbkdf2_hmac("sha256", pw, salt, int(rec["iterations"]), size)
+    raise ValueError("unknown password scheme")
+
+
+def hash_password(password: str) -> dict:
+    # scrypt needs OpenSSL 1.1; PBKDF2 is there for Pythons built without it.
+    if hasattr(hashlib, "scrypt"):
+        rec = {"scheme": "scrypt", "n": 2 ** 15, "r": 8, "p": 1}
+    else:
+        rec = {"scheme": "pbkdf2-sha256", "iterations": 600_000}
+    salt = secrets.token_bytes(16)
+    rec.update(salt=_b64(salt), hash=_b64(_derive(password, rec, salt, 32)))
+    return rec
+
+
+def check_password(password: str, rec) -> bool:
+    try:
+        want = _unb64(rec["hash"])
+        got = _derive(password, rec, _unb64(rec["salt"]), len(want))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    return hmac.compare_digest(got, want)
+
+
+def web_file(store: Store) -> Path:
+    return store.root / "web.json"
+
+
+def set_password(store: Store, password: str) -> None:
+    """Save the page's password. A new key for signing session cookies goes with it, so
+    browsers signed in before have to sign in again."""
+    if len(unicodedata.normalize("NFC", password)) < MIN_PASSWORD:
+        raise CrosstalkError(f"the password needs at least {MIN_PASSWORD} characters")
+    write_json_atomic(web_file(store), {"password": hash_password(password),
+                                        "secret": secrets.token_urlsafe(32)})
+
+
+def ask_password(first: bool = False) -> str:
+    """A new password: typed twice at a terminal, or the first line of stdin."""
+    if not sys.stdin.isatty():
+        return sys.stdin.readline().rstrip("\r\n")
+    import getpass
+
+    if first:
+        print("crosstalk web: choose a password for the web page. You'll type it in the browser.",
+              flush=True)
+    try:
+        while True:
+            password = getpass.getpass("New password: ")
+            if len(unicodedata.normalize("NFC", password)) < MIN_PASSWORD:
+                print(f"Use at least {MIN_PASSWORD} characters.", flush=True)
+            elif getpass.getpass("Again: ") != password:
+                print("Those didn't match. Try again.", flush=True)
+            else:
+                return password
+    except EOFError:
+        raise CrosstalkError("no password given")
+
+
+class WebAuth:
+    """The page's password and session key, from web.json in the store.
+
+    The file is read again when it changes, so `crosstalk web --set-password` takes
+    effect in a running server and signs every browser out. Session cookies carry their
+    expiry and an HMAC of it, so they survive restarts without a session list.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.lock = threading.Lock()
+        self._stamp = None
+        self._data: dict = {}
+        self._failures: dict = {}  # address -> times of recent wrong passwords
+
+    def _current(self) -> dict:
+        try:
+            st = self.path.stat()
+            stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        with self.lock:
+            if stamp != self._stamp:
+                data = read_json(self.path, {}) if stamp else {}
+                self._data = data if isinstance(data, dict) else {}
+                self._stamp = stamp
+            return self._data
+
+    def _secret(self) -> bytes | None:
+        data = self._current()
+        secret = data.get("secret")
+        if isinstance(data.get("password"), dict) and isinstance(secret, str) and len(secret) >= 32:
+            return secret.encode("utf-8")
+        return None
+
+    @property
+    def ready(self) -> bool:
+        """Whether a password is set."""
+        return self._secret() is not None
+
+    @staticmethod
+    def _sign(secret: bytes, body: str) -> str:
+        return _b64(hmac.new(secret, body.encode("utf-8"), hashlib.sha256).digest())
+
+    def new_session(self, seconds: int = SESSION_SECONDS) -> str:
+        secret = self._secret()
+        if secret is None:
+            raise CrosstalkError("no password is set")
+        body = f"{int(time.time()) + seconds}.{secrets.token_urlsafe(9)}"
+        return body + "." + self._sign(secret, body)
+
+    def session_expiry(self, value: str) -> float:
+        """When a session cookie runs out, or 0 if it isn't valid now."""
+        secret = self._secret()
+        body, _, mac = (value or "").rpartition(".")
+        if secret is None or not body:
+            return 0
+        if not hmac.compare_digest(mac.encode("utf-8", "replace"), self._sign(secret, body).encode("utf-8")):
+            return 0
+        try:
+            expires = int(body.split(".", 1)[0])
+        except ValueError:
+            return 0
+        return expires if expires > time.time() else 0
+
+    def login(self, addr: str, password: str) -> tuple:
+        """Check a password sent from addr. Returns a new session cookie value or None,
+        and how many seconds addr must wait after too many wrong passwords."""
+        now = time.monotonic()
+        with self.lock:
+            for a in [a for a, ts in self._failures.items() if now - ts[-1] >= LOGIN_WINDOW]:
+                del self._failures[a]
+            recent = [t for t in self._failures.get(addr, ()) if now - t < LOGIN_WINDOW]
+            if len(recent) >= LOGIN_ATTEMPTS:
+                self._failures[addr] = recent
+                return None, int(LOGIN_WINDOW - (now - recent[0])) + 1
+            # Count it as wrong until it checks out, so parallel guesses can't get more tries.
+            self._failures[addr] = recent + [now]
+        rec = self._current().get("password")
+        if self.ready and check_password(password, rec):
+            with self.lock:
+                self._failures.pop(addr, None)
+            return self.new_session(), 0
+        return None, 0
+
+
 class WebApp:
     """State shared by the request handlers: the identity, the channels it follows and
     how many browsers have it open."""
 
-    def __init__(self, store: Store, channels: list, *, name: str | None = None, token: str,
+    def __init__(self, store: Store, channels: list, *, name: str | None = None, auth: WebAuth,
                  bell: bool = False):
         self.store = store
-        self.token = token
+        self.auth = auth
         self.ident = detect(name=name, config=store.config(), role="user", variant="web")
         self.follow_all = not channels
         self.lock = threading.RLock()
@@ -89,6 +246,7 @@ class WebApp:
         for ch in self.channels:
             store.ensure_cursor(ch, self.ident.id)
         self.page = Path(__file__).with_name("web.html").read_text("utf-8")
+        self.login_page = Path(__file__).with_name("login.html").read_text("utf-8")
         # The terminal title names the session and counts unread messages from others,
         # with "@" if one is for you. Reading them in the page clears the count.
         self.title = TerminalTitle()
@@ -304,28 +462,34 @@ def make_handler(app: WebApp, *, loopback: bool):
             host = urlsplit("//" + (self.headers.get("Host") or "")).hostname or ""
             return is_loopback(host)
 
-        def _authed(self) -> bool:
-            want = app.token.encode()
-            auth = self.headers.get("Authorization") or ""
-            if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip().encode(), want):
-                return True
+        def _session_cookie(self) -> str:
             try:
                 jar = SimpleCookie(self.headers.get("Cookie") or "")
             except CookieError:
-                return False
+                return ""
             morsel = jar.get(self.cookie_name)
-            return bool(morsel) and hmac.compare_digest(morsel.value.encode("utf-8", "replace"), want)
+            return morsel.value if morsel else ""
+
+        def _session(self) -> float:
+            """When this request's session runs out, or 0 if it isn't signed in."""
+            return app.auth.session_expiry(self._session_cookie())
+
+        def _authed(self) -> bool:
+            return self._session() > 0
 
         @property
         def cookie_name(self) -> str:
             return f"crosstalk_{self.server.server_address[1]}"
+
+        def _cookie(self, value: str, max_age: int = SESSION_SECONDS) -> str:
+            return f"{self.cookie_name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict"
 
         def _same_origin(self) -> bool:
             site = self.headers.get("Sec-Fetch-Site")
             if site and site not in ("same-origin", "none"):
                 return False
             origin = self.headers.get("Origin")
-            if origin is None:
+            if origin is None or (origin == "null" and site == "same-origin"):
                 return True
             return urlsplit(origin).netloc == (self.headers.get("Host") or "")
 
@@ -333,39 +497,43 @@ def make_handler(app: WebApp, *, loopback: bool):
 
         def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None) -> None:
             self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
-            for k, v in (extra or {}).items():
+            headers = {"Content-Type": ctype, "Content-Length": str(len(body)), "Cache-Control": "no-store",
+                       "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}
+            headers.update(extra or {})
+            for k, v in headers.items():
                 self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
 
-        def _json(self, code: int, obj) -> None:
-            self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+        def _json(self, code: int, obj, extra: dict | None = None) -> None:
+            self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8",
+                       extra)
 
         def _fail(self, code: int, message: str) -> None:
             self._json(code, {"error": message})
 
-        def _page(self) -> None:
+        def _page(self, extra: dict | None = None) -> None:
             nonce = secrets.token_urlsafe(16)
-            html = app.page.replace("{{NONCE}}", nonce)
+            page = app.page.replace("{{NONCE}}", nonce)
             csp = ("default-src 'none'; "
                    f"script-src 'nonce-{nonce}'; "
                    "style-src 'unsafe-inline'; "
                    "img-src data:; "
                    "connect-src 'self'; "
                    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-            self._send(200, html.encode("utf-8"), "text/html; charset=utf-8",
-                       {"Content-Security-Policy": csp, "X-Frame-Options": "DENY"})
+            self._send(200, page.encode("utf-8"), "text/html; charset=utf-8",
+                       {"Content-Security-Policy": csp, "X-Frame-Options": "DENY", **(extra or {})})
 
-        def _locked_out(self) -> None:
-            body = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
-                    "<title>crosstalk</title><body style='font:16px system-ui;padding:24px'>"
-                    "<p>Open the link that <code>crosstalk web</code> printed. It carries the access token.</p>")
-            self._send(401, body.encode("utf-8"), "text/html; charset=utf-8")
+        def _login_page(self, code: int = 200, error: str = "", extra: dict | None = None) -> None:
+            note = f'<p class="err" role="alert">{html.escape(error)}</p>' if error else ""
+            page = app.login_page.replace("{{ERROR}}", note)
+            csp = ("default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
+                   "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+            # With no-referrer, browsers send "Origin: null" on the form's POST; same-origin
+            # keeps the real origin there for the cross-site check.
+            self._send(code, page.encode("utf-8"), "text/html; charset=utf-8",
+                       {"Content-Security-Policy": csp, "X-Frame-Options": "DENY",
+                        "Referrer-Policy": "same-origin", **(extra or {})})
 
         # ---- routes ---------------------------------------------------------
 
@@ -375,18 +543,19 @@ def make_handler(app: WebApp, *, loopback: bool):
             url = urlsplit(self.path)
             query = parse_qs(url.query)
             if url.path == "/":
-                token = (query.get("t") or [""])[0]
-                if token and hmac.compare_digest(token.encode("utf-8", "replace"), app.token.encode()):
-                    cookie = (f"{self.cookie_name}={app.token}; Path=/; Max-Age=31536000; "
-                              "HttpOnly; SameSite=Strict")
-                    return self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": cookie})
-                if not self._authed():
-                    return self._locked_out()
+                expires = self._session()
+                if not expires:
+                    return self._login_page()
+                if expires - time.time() < SESSION_SECONDS / 2:
+                    # Used regularly, a sign-in doesn't run out.
+                    return self._page({"Set-Cookie": self._cookie(app.auth.new_session())})
                 return self._page()
+            if url.path == "/login":
+                return self._send(303, b"", "text/plain", {"Location": "/"})
             if not url.path.startswith("/api/"):
                 return self._fail(404, "not found")
             if not self._authed():
-                return self._fail(401, "missing or wrong token")
+                return self._fail(401, "sign in first")
             try:
                 if url.path == "/api/state":
                     return self._json(200, app.state())
@@ -401,8 +570,10 @@ def make_handler(app: WebApp, *, loopback: bool):
         def do_POST(self):
             if not self._host_ok():
                 return self._fail(403, "unexpected Host header")
+            if urlsplit(self.path).path == "/login":
+                return self._login()
             if not self._authed():
-                return self._fail(401, "missing or wrong token")
+                return self._fail(401, "sign in first")
             if not self._same_origin():
                 return self._fail(403, "cross-site request")
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -421,13 +592,43 @@ def make_handler(app: WebApp, *, loopback: bool):
             if not isinstance(data, dict):
                 return self._fail(400, "bad JSON")
             route = {"/api/send": self._post_send, "/api/read": self._post_read,
-                     "/api/join": self._post_join, "/api/leave": self._post_leave}.get(urlsplit(self.path).path)
+                     "/api/join": self._post_join, "/api/leave": self._post_leave,
+                     "/api/logout": self._post_logout}.get(urlsplit(self.path).path)
             if route is None:
                 return self._fail(404, "not found")
             try:
                 return route(data)
             except CrosstalkError as e:
                 return self._fail(400, str(e))
+
+        def _login(self) -> None:
+            """The sign-in form's POST: a password, form-encoded."""
+            if not self._same_origin():
+                return self._fail(403, "cross-site request")
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/x-www-form-urlencoded":
+                return self._fail(415, "send the sign-in form")
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_LOGIN_REQUEST:
+                return self._fail(413, "request too large")
+            try:
+                form = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
+            except UnicodeDecodeError:
+                return self._fail(400, "bad form")
+            if not app.auth.ready:
+                return self._login_page(503, "No password is set. Run crosstalk web --set-password.")
+            password = (form.get("password") or [""])[0]
+            session, wait = app.auth.login(self.client_address[0], password)
+            if wait:
+                minutes = (wait + 59) // 60
+                return self._login_page(429, f"Too many wrong passwords. Try again in {minutes} "
+                                             f"minute{'s' if minutes != 1 else ''}.", {"Retry-After": str(wait)})
+            if session is None:
+                return self._login_page(401, "Wrong password.")
+            self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": self._cookie(session)})
 
         # ---- handlers -------------------------------------------------------
 
@@ -493,6 +694,9 @@ def make_handler(app: WebApp, *, loopback: bool):
             app.leave(self._channel(data.get("channel")))
             self._json(200, app.state())
 
+        def _post_logout(self, data: dict) -> None:
+            self._json(200, {"signed_out": True}, {"Set-Cookie": self._cookie("", max_age=0)})
+
         # ---- live updates ---------------------------------------------------
 
         def _event(self, name: str, data) -> None:
@@ -508,6 +712,7 @@ def make_handler(app: WebApp, *, loopback: bool):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.close_connection = True
+            session = self._session_cookie()
             app.stream_opened()
             try:
                 # Tail every channel from its current end; the page loads the history
@@ -518,6 +723,8 @@ def make_handler(app: WebApp, *, loopback: bool):
                 self._event("hello", app.state())
                 last_state = time.monotonic()
                 while not app.stop.wait(POLL_SECONDS):
+                    if not app.auth.session_expiry(session):
+                        break  # signed out by a new password, or ran out; the page finds out on reconnecting
                     app.scan_channels()
                     chans = app.current()
                     for ch in chans:
@@ -568,10 +775,13 @@ def open_url(url: str) -> None:
 
 
 def serve_web(store: Store, channels: list, *, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
-              name: str | None = None, new_token: bool = False, open_browser: bool = False,
-              bell: bool = False) -> int:
-    token = load_token(store, new=new_token)
-    app = WebApp(store, channels, name=name, token=token, bell=bell)
+              name: str | None = None, open_browser: bool = False, bell: bool = False) -> int:
+    auth = WebAuth(web_file(store))
+    if not auth.ready:
+        if not sys.stdin.isatty():
+            raise CrosstalkError("the web page needs a password first: run crosstalk web --set-password")
+        set_password(store, ask_password(first=True))
+    app = WebApp(store, channels, name=name, auth=auth, bell=bell)
     loopback = is_loopback(host)
     cls = _Server6 if ":" in host else _Server
     try:
@@ -581,13 +791,13 @@ def serve_web(store: Store, channels: list, *, host: str = "127.0.0.1", port: in
         raise CrosstalkError(f"can't listen on {host}:{port}: {e.strerror or e}.{hint}")
     bound = httpd.server_address[1]
     shown = "localhost" if host in ("0.0.0.0", "::") else (f"[{host}]" if ":" in host else host)
-    url = f"http://{shown}:{bound}/?t={token}"
+    url = f"http://{shown}:{bound}/"
     what = "every channel" if app.follow_all else ", ".join("#" + c for c in app.channels)
     print(f"crosstalk web: {url}", flush=True)
     print(f"  as {app.ident.id}, following {what}. Ctrl-C to stop.", flush=True)
     if not loopback:
-        print("  Listening beyond this device: anyone on the network with the link can read and send, "
-              "and the traffic isn't encrypted.", flush=True)
+        print("  Listening beyond this device: anyone on the network who has the password can read and "
+              "send, and the traffic isn't encrypted, the password included.", flush=True)
     app.save()
     threading.Thread(target=app.heartbeat, daemon=True).start()
     watcher = None

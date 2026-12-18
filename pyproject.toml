@@ -25,4 +25,4 @@ crosstalk = "crosstalk.cli:main"
 packages = ["crosstalk"]
 
 [tool.setuptools.package-data]
-crosstalk = ["web.html"]
+crosstalk = ["web.html", "login.html"]

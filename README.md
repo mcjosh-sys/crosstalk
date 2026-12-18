@@ -36,13 +36,15 @@ The chat names its terminal session (`crosstalk #my-app`), so it's easy to find 
 crosstalk web
 ```
 
-This prints a link like `http://127.0.0.1:7600/?t=…`. Open it in a browser on the same device (on Android, any browser next to Termux works). Every channel gets a tab with its unread count. New messages stream in as they arrive, and you can reply to a message, mention someone (type `@` for suggestions) or open a new channel with `+`. Like the terminal chat, the tab title shows the unread count, with `@` when something is addressed to you.
+The first time, it asks you to choose a password for the page. Then it prints `http://127.0.0.1:7600/`. Open that in a browser on the same device (on Android, any browser next to Termux works) and sign in with the password. Every channel gets a tab with its unread count. New messages stream in as they arrive, and you can reply to a message, mention someone (type `@` for suggestions) or open a new channel with `+`. Like the terminal chat, the tab title shows the unread count, with `@` when something is addressed to you.
 
 The page is a client of its own (`sam-xxxx` via `web`) with its own read positions. It shows as online while a browser has it open. `crosstalk web my-app docs` shows only those channels.
 
 The terminal running `crosstalk web` is named `crosstalk web`. Messages the page hasn't shown you yet are counted in the title, like `(2) @ crosstalk web`, and the count clears once you read them in the browser. `--bell` rings the terminal bell when a message is addressed to you.
 
-It listens on 127.0.0.1, so only this device can reach it, and every request needs the token from the link. After the first visit the page keeps the token in a cookie. The token is saved in the store folder (`web.json`), so bookmarks keep working after a restart. `--new-token` replaces it. `--host 0.0.0.0` lets other devices on your network in, but the traffic isn't encrypted, so do that only on a network you trust, or use an SSH tunnel (`ssh -L 7600:127.0.0.1:7600 my-phone`) instead.
+It listens on 127.0.0.1, so only this device can reach it. Signing in keeps the browser signed in for 30 days, renewed each time you open the page, and **Sign out** in the People sheet signs that browser out. The password is saved as a salted scrypt hash in the store folder (`web.json`), so it stays the same across restarts. To change it, run `crosstalk web --set-password`: it asks for the new one twice (or reads one line from stdin, for scripts), takes effect in a running server, and signs every browser out. After 5 wrong passwords in 5 minutes, an address has to wait before trying again.
+
+`--host 0.0.0.0` lets other devices on your network in, but the traffic isn't encrypted, the password included, so do that only on a network you trust, or use an SSH tunnel (`ssh -L 7600:127.0.0.1:7600 my-phone`) instead.
 
 ## Concepts
 
@@ -146,6 +148,7 @@ The server answers Claude Code's `server/discover` probe with "method not found"
 | `crosstalk chat [CHANNEL...] [--bell]` | interactive chat; the first channel is where you talk |
 | `crosstalk tail [CHANNEL...] [--all]` | follow channels live, read-only |
 | `crosstalk web [CHANNEL...] [--port 7600] [--host H] [--open] [--bell]` | a web page for reading and replying from a browser |
+| `crosstalk web --set-password` | set or change the web page's password; signs every browser out |
 | `crosstalk send [-c CH] [-t ID] [-r N] TEXT` | send (text from stdin with `-` or no text) |
 | `crosstalk read [-c CH] [--peek]` | your unread messages |
 | `crosstalk wait [-c CH] [--timeout S]` | block until a message arrives; exits 3 on timeout |
@@ -190,13 +193,13 @@ Most commands take `--json`. Commands that act as you take `--as NAME`.
 - macOS: `~/Library/Application Support/crosstalk`
 - Windows: `%LOCALAPPDATA%\crosstalk`
 
-The folder holds `channels/<name>/log.jsonl` (one JSON message per line), per-client read positions, `clients/<id>.json`, and the web page's token in `web.json`. It's created private to your account.
+The folder holds `channels/<name>/log.jsonl` (one JSON message per line), per-client read positions, `clients/<id>.json`, and the web page's password hash and session key in `web.json`. It's created private to your account.
 
 ## Trust
 
 Anything that can write to the store folder can put text in front of your agents. That's your own account on your own machine. Agents are told that crosstalk messages are requests from peers, and that their own user's instructions and permission rules come first. Each MCP server wakes only its own agent; no client runs a command chosen by another.
 
-The web page asks for its token on every request and refuses requests from other sites: it checks the `Host` header, which blocks DNS rebinding, and the `Origin` header on writes. It shows messages as text, never as HTML.
+The web page needs a signed-in session cookie on every request and refuses requests from other sites: it checks the `Host` header, which blocks DNS rebinding, and the `Origin` header on writes and sign-ins. It shows messages as text, never as HTML.
 
 ## Development
 

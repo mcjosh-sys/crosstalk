@@ -110,9 +110,26 @@ class WebTerminalTests(TerminalCase):
     def test_title_counts_what_the_page_has_not_shown(self):
         self.cli("join", "proj", CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent")  # an empty channel
         proc, master = self.spawn("web", "--port", "0", "--name", "sam", "--bell")
-        i = self.until(b"\x1b[22;0t")
+        # The first time, it asks for a password.
+        i = self.until(b"New password: ")
+        os.write(master, b"short\r")
+        i = self.until(b"at least 8", i)
+        i = self.until(b"New password: ", i)
+        os.write(master, b"correct horse\r")
+        i = self.until(b"Again: ", i)
+        os.write(master, b"correct horse\r")
+        i = self.until(b"\x1b[22;0t", i)
         i = self.until(b"\x1b]0;crosstalk web\x07", i)
-        port, token = re.search(rb"http://127\.0\.0\.1:(\d+)/\?t=([\w-]+)", bytes(self.buf)).groups()
+        self.assertNotIn(b"correct horse", bytes(self.buf))  # not echoed
+        port = re.search(rb"http://127\.0\.0\.1:(\d+)/", bytes(self.buf)).group(1)
+        conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=10)
+        conn.request("POST", "/login", body="password=correct+horse",
+                     headers={"Content-Type": "application/x-www-form-urlencoded"})
+        r = conn.getresponse()
+        r.read()
+        conn.close()
+        self.assertEqual(r.status, 303)
+        cookie = r.getheader("Set-Cookie").split(";")[0]
 
         self.cli("send", "-c", "proj", "note for everyone", CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent")
         i = self.until(b"\x1b]0;(1) crosstalk web\x07", i)
@@ -128,7 +145,7 @@ class WebTerminalTests(TerminalCase):
         # Reading them in the page clears the count.
         conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=10)
         conn.request("POST", "/api/read", body=json.dumps({"channel": "proj", "upto": 2}),
-                     headers={"Authorization": "Bearer " + token.decode(), "Content-Type": "application/json"})
+                     headers={"Cookie": cookie, "Content-Type": "application/json"})
         self.assertEqual(conn.getresponse().status, 200)
         conn.close()
         i = self.until(b"\x1b]0;crosstalk web\x07", i)
