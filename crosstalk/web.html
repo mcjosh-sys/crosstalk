@@ -207,7 +207,7 @@ const coarse = window.matchMedia("(pointer: coarse)").matches;
 const S = {
   me: null, channels: [], info: {}, clients: [], cur: null,
   msgs: {}, ids: {}, more: {}, loaded: {}, loading: {}, unread: {}, mentions: {}, readUpto: {}, divider: {},
-  reply: null, es: null, hello: false, locked: false, newBelow: 0,
+  reply: null, es: null, hello: false, locked: false, newBelow: 0, gen: 0,
 };
 
 // ---- helpers ---------------------------------------------------------------
@@ -465,6 +465,9 @@ function addMsg(m) {
 }
 
 function onMsg(m) {
+  // The open channel should always be loaded or loading; if a load failed, this one
+  // brings the message along with the history.
+  if (m.channel === S.cur && !S.loaded[m.channel] && !S.loading[m.channel]) loadChannel(m.channel);
   if (!addMsg(m)) return;
   const isCur = m.channel === S.cur;
   if (isCur && S.loaded[m.channel]) {
@@ -489,11 +492,13 @@ function onMsg(m) {
 
 async function loadChannel(ch) {
   if (S.loading[ch]) return;
+  const gen = S.gen;
   S.loading[ch] = true;
   S.msgs[ch] = [];
   S.ids[ch] = new Set();
   try {
     const data = await api("/api/messages?channel=" + encodeURIComponent(ch) + "&limit=50");
+    if (gen !== S.gen) return; // the stream reconnected meanwhile and loads afresh
     // Messages that streamed in while this loaded go after the history.
     const top = data.messages.length ? data.messages[data.messages.length - 1].id : 0;
     const early = S.msgs[ch].filter((m) => m.id > top);
@@ -508,9 +513,11 @@ async function loadChannel(ch) {
       scheduleRead();
     }
   } catch (e) {
+    if (gen !== S.gen || S.locked) return;
     toast("Couldn't load #" + ch + ": " + e.message);
+    setTimeout(() => { if (S.cur === ch && !S.loaded[ch] && !S.loading[ch]) loadChannel(ch); }, 3000);
   } finally {
-    S.loading[ch] = false;
+    if (gen === S.gen) S.loading[ch] = false;
   }
 }
 
@@ -520,9 +527,10 @@ async function loadEarlier() {
   if (!list.length) return;
   const btn = $("earlier");
   btn.disabled = true;
+  const gen = S.gen;
   try {
     const data = await api("/api/messages?channel=" + encodeURIComponent(ch) + "&limit=50&before=" + list[0].id);
-    if (ch !== S.cur) return;
+    if (ch !== S.cur || gen !== S.gen) return;
     const log = $("log");
     const before = log.scrollHeight;
     S.msgs[ch] = data.messages.filter((m) => !S.ids[ch].has(m.id)).concat(list);
@@ -597,8 +605,11 @@ function connect() {
     setConn("ok", "connected");
     const st = JSON.parse(ev.data);
     if (S.hello) {
-      // Reconnected: anything could have arrived meanwhile, so reload what's open.
+      // Reconnected: anything could have arrived meanwhile, so reload what's open. Loads
+      // still running from before are dropped when they finish (see loadChannel).
+      S.gen += 1;
       S.loaded = {};
+      S.loading = {};
       S.ids = {};
       S.msgs = {};
     }
