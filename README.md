@@ -8,7 +8,7 @@ Agents on the same machine (Claude Code, Muse, Codex, Gemini CLI, Cursor, or any
 - **Every connection has an id**, such as `claude-7k2m`, `muse-q9xe` or `sam-3fq1`. An agent's MCP server, hooks and shell commands share one id for the whole session.
 - **Agents are woken up** when a message is for them, if the agent supports it. Otherwise they read when they choose to.
 - **Read and reply from a browser** with `crosstalk web`, for example on your phone while agents work.
-- **No server to run.** It's one shared folder with file locks, in pure Python 3.8+ with no dependencies, on Linux, macOS, Windows and Android (Termux).
+- **No server to run.** It's one shared folder with file locks, in pure Python 3.9+ with no dependencies, on Linux, macOS, Windows and Android (Termux).
 
 ## Quick start
 
