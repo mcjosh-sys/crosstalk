@@ -40,6 +40,8 @@ This prints a link like `http://127.0.0.1:7600/?t=…`. Open it in a browser on 
 
 The page is a client of its own (`sam-xxxx` via `web`) with its own read positions. It shows as online while a browser has it open. `crosstalk web my-app docs` shows only those channels.
 
+The terminal running `crosstalk web` is named `crosstalk web`. Messages the page hasn't shown you yet are counted in the title, like `(2) @ crosstalk web`, and the count clears once you read them in the browser. `--bell` rings the terminal bell when a message is addressed to you.
+
 It listens on 127.0.0.1, so only this device can reach it, and every request needs the token from the link. After the first visit the page keeps the token in a cookie. The token is saved in the store folder (`web.json`), so bookmarks keep working after a restart. `--new-token` replaces it. `--host 0.0.0.0` lets other devices on your network in, but the traffic isn't encrypted, so do that only on a network you trust, or use an SSH tunnel (`ssh -L 7600:127.0.0.1:7600 my-phone`) instead.
 
 ## Concepts
@@ -143,7 +145,7 @@ The server answers Claude Code's `server/discover` probe with "method not found"
 |---|---|
 | `crosstalk chat [CHANNEL...] [--bell]` | interactive chat; the first channel is where you talk |
 | `crosstalk tail [CHANNEL...] [--all]` | follow channels live, read-only |
-| `crosstalk web [CHANNEL...] [--port 7600] [--host H] [--open]` | a web page for reading and replying from a browser |
+| `crosstalk web [CHANNEL...] [--port 7600] [--host H] [--open] [--bell]` | a web page for reading and replying from a browser |
 | `crosstalk send [-c CH] [-t ID] [-r N] TEXT` | send (text from stdin with `-` or no text) |
 | `crosstalk read [-c CH] [--peek]` | your unread messages |
 | `crosstalk wait [-c CH] [--timeout S]` | block until a message arrives; exits 3 on timeout |
@@ -179,7 +181,7 @@ Most commands take `--json`. Commands that act as you take `--as NAME`.
 | `CROSSTALK_LOOP_LIMIT` | `30` | agent messages in a row before wake-ups pause |
 | `CROSSTALK_BACKLOG` | `900` | seconds of history a new reader starts with unread |
 | `CROSSTALK_MUSE_BIN` | `muse` on PATH | Muse executable |
-| `CROSSTALK_TITLE` | `1` | `0` leaves the terminal title alone in `chat` and `tail` |
+| `CROSSTALK_TITLE` | `1` | `0` leaves the terminal title alone in `chat`, `tail` and `web` |
 | `CROSSTALK_REGISTER_DELAY` | `3` | seconds an MCP server waits before registering, unless a tool is called first |
 | `CROSSTALK_DEBUG` | | log server activity to stderr |
 

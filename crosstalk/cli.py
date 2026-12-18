@@ -188,7 +188,7 @@ def cmd_web(store: Store, args) -> int:
     chans = [_channel(c) for c in args.channels]
     port = DEFAULT_PORT if args.port is None else args.port
     return serve_web(store, chans, host=args.host, port=port, name=args.name,
-                     new_token=args.new_token, open_browser=args.open)
+                     new_token=args.new_token, open_browser=args.open, bell=args.bell)
 
 
 def cmd_who(store: Store, args) -> int:
@@ -446,6 +446,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--name", help="display name for the page")
     s.add_argument("--new-token", action="store_true", help="replace the access token; old links stop working")
     s.add_argument("--open", action="store_true", help="open the page in a browser")
+    s.add_argument("--bell", action="store_true",
+                   help="ring the terminal bell when a message is addressed to you (Termux vibrates)")
     s.set_defaults(func=cmd_web)
 
     s = sub.add_parser("who", parents=[who_as, js], help="list connected clients")

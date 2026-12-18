@@ -17,11 +17,18 @@ import threading
 from .util import IS_WINDOWS
 
 
-def chat_title(channel: str, unseen: int = 0, mentioned: bool = False) -> str:
-    base = f"crosstalk #{channel}"
+def counted(base: str, unseen: int = 0, mentioned: bool = False) -> str:
+    """A title with the unseen-message count in front, and "@" if one of them is for you."""
     if unseen <= 0:
         return base
     return f"({unseen}) " + ("@ " if mentioned else "") + base
+
+
+def chat_title(channel: str, unseen: int = 0, mentioned: bool = False) -> str:
+    return counted(f"crosstalk #{channel}", unseen, mentioned)
+
+
+WEB_TITLE = "crosstalk web"
 
 
 def _clean(text: str) -> str:

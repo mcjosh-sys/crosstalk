@@ -1,5 +1,8 @@
+import http.client
+import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -8,7 +11,7 @@ import unittest
 
 from helpers import ROOT, TempHome, clean_env
 
-from crosstalk.term import chat_title
+from crosstalk.term import WEB_TITLE, chat_title, counted
 
 OSC_TITLE = re.compile(rb"\x1b\]0;[^\x07]*\x07")
 
@@ -18,14 +21,16 @@ class TitleTextTests(unittest.TestCase):
         self.assertEqual(chat_title("demo"), "crosstalk #demo")
         self.assertEqual(chat_title("demo", 3), "(3) crosstalk #demo")
         self.assertEqual(chat_title("demo", 2, True), "(2) @ crosstalk #demo")
+        self.assertEqual(counted(WEB_TITLE, 1, True), "(1) @ crosstalk web")
 
 
 @unittest.skipUnless(os.name == "posix", "needs a pseudo-terminal")
-class ChatTerminalTests(TempHome):
-    def start_chat(self, *args, **env):
+class TerminalCase(TempHome):
+    def spawn(self, *args, **env):
+        """Run crosstalk with a pseudo-terminal as its terminal, collecting what it writes."""
         master, slave = os.openpty()
         env = clean_env(CROSSTALK_HOME=self.home, CROSSTALK_ROLE="user", TERM="xterm", **env)
-        proc = subprocess.Popen([sys.executable, "-m", "crosstalk", "chat", "proj", "--name", "sam", *args],
+        proc = subprocess.Popen([sys.executable, "-m", "crosstalk", *args],
                                 stdin=slave, stdout=slave, stderr=slave, env=env, cwd=ROOT,
                                 start_new_session=True)
         os.close(slave)
@@ -61,6 +66,14 @@ class ChatTerminalTests(TempHome):
             time.sleep(0.05)
         self.fail(f"never saw {needle!r}; output ends with {bytes(self.buf)[-300:]!r}")
 
+    def bells(self) -> int:
+        return OSC_TITLE.sub(b"", bytes(self.buf)).count(b"\x07")
+
+
+class ChatTerminalTests(TerminalCase):
+    def start_chat(self, *args, **env):
+        return self.spawn("chat", "proj", "--name", "sam", *args, **env)
+
     def test_title_names_the_session_and_counts_unseen_messages(self):
         proc, master = self.start_chat("--bell")
         i = self.until(b"\x1b[22;0t")  # the old title is saved first
@@ -69,11 +82,11 @@ class ChatTerminalTests(TempHome):
 
         self.cli("send", "-c", "proj", "note for everyone", CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent")
         i = self.until(b"\x1b]0;(1) crosstalk #proj\x07", i)
-        self.assertNotIn(b"\x07", OSC_TITLE.sub(b"", bytes(self.buf)), "bell rang without a mention")
+        self.assertEqual(self.bells(), 0, "bell rang without a mention")
 
         self.cli("send", "-c", "proj", "@sam look at this", CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent")
         i = self.until(b"\x1b]0;(2) @ crosstalk #proj\x07", i)
-        self.assertIn(b"\x07", OSC_TITLE.sub(b"", bytes(self.buf)), "no bell for a mention")
+        self.assertEqual(self.bells(), 1, "no bell for a mention")
 
         os.write(master, b"\r")  # pressing Enter counts as having looked
         i = self.until(b"\x1b]0;crosstalk #proj\x07", i)
@@ -91,6 +104,38 @@ class ChatTerminalTests(TempHome):
         self.assertEqual(proc.wait(10), 0)
         self.assertNotIn(b"\x1b]0;", bytes(self.buf))
         self.assertNotIn(b"\x1b[22;0t", bytes(self.buf))
+
+
+class WebTerminalTests(TerminalCase):
+    def test_title_counts_what_the_page_has_not_shown(self):
+        self.cli("join", "proj", CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent")  # an empty channel
+        proc, master = self.spawn("web", "--port", "0", "--name", "sam", "--bell")
+        i = self.until(b"\x1b[22;0t")
+        i = self.until(b"\x1b]0;crosstalk web\x07", i)
+        port, token = re.search(rb"http://127\.0\.0\.1:(\d+)/\?t=([\w-]+)", bytes(self.buf)).groups()
+
+        self.cli("send", "-c", "proj", "note for everyone", CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent")
+        i = self.until(b"\x1b]0;(1) crosstalk web\x07", i)
+        self.assertEqual(self.bells(), 0, "bell rang without a mention")
+
+        self.cli("send", "-c", "proj", "@sam look at this", CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent")
+        i = self.until(b"\x1b]0;(2) @ crosstalk web\x07", i)
+        deadline = time.time() + 5
+        while self.bells() < 1 and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.bells(), 1, "no bell for a mention")
+
+        # Reading them in the page clears the count.
+        conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=10)
+        conn.request("POST", "/api/read", body=json.dumps({"channel": "proj", "upto": 2}),
+                     headers={"Authorization": "Bearer " + token.decode(), "Content-Type": "application/json"})
+        self.assertEqual(conn.getresponse().status, 200)
+        conn.close()
+        i = self.until(b"\x1b]0;crosstalk web\x07", i)
+
+        proc.send_signal(signal.SIGTERM)
+        self.until(b"\x1b[23;0t", i)  # the old title comes back
+        self.assertEqual(proc.wait(10), 0)
 
 
 if __name__ == "__main__":

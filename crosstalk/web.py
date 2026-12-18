@@ -6,7 +6,8 @@ token once; the page then keeps it in a cookie. New messages stream to the page 
 server-sent events.
 
 The page is its own client (via "web") with its own read positions. It counts as
-online while a browser has it open.
+online while a browser has it open. In the terminal it runs in, the title counts the
+messages the page hasn't shown as read yet, like `crosstalk chat` does.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import __version__
 from .identity import detect, hostname, project_dir
 from .store import HEARTBEAT_SECONDS, Store, Tailer, is_addressed_to
+from .term import WEB_TITLE, TerminalTitle, counted
 from .util import CrosstalkError, check_name, now_iso, read_json, slug, tilde, write_json_atomic
 
 DEFAULT_PORT = 7600
@@ -37,6 +39,7 @@ MAX_REQUEST = 256 * 1024
 POLL_SECONDS = 0.5
 CHANNEL_SCAN_SECONDS = 2.0
 STATE_SECONDS = 10.0
+TITLE_SECONDS = 1.0
 HISTORY_LIMIT = 50
 LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
 
@@ -64,7 +67,8 @@ class WebApp:
     """State shared by the request handlers: the identity, the channels it follows and
     how many browsers have it open."""
 
-    def __init__(self, store: Store, channels: list, *, name: str | None = None, token: str):
+    def __init__(self, store: Store, channels: list, *, name: str | None = None, token: str,
+                 bell: bool = False):
         self.store = store
         self.token = token
         self.ident = detect(name=name, config=store.config(), role="user", variant="web")
@@ -85,6 +89,11 @@ class WebApp:
         for ch in self.channels:
             store.ensure_cursor(ch, self.ident.id)
         self.page = Path(__file__).with_name("web.html").read_text("utf-8")
+        # The terminal title names the session and counts unread messages from others,
+        # with "@" if one is for you. Reading them in the page clears the count.
+        self.title = TerminalTitle()
+        self.ring = bell
+        self.title_dirty = threading.Event()
         self._last_scan = time.monotonic()
 
     # ---- presence -----------------------------------------------------------
@@ -169,6 +178,7 @@ class WebApp:
                 self.channels.append(ch)
                 self.joined_at[ch] = self.store.last_id(ch)
                 self.version += 1
+        self.title_dirty.set()
         self.save()
 
     def leave(self, ch: str) -> None:
@@ -176,7 +186,51 @@ class WebApp:
             if ch in self.channels:
                 self.channels.remove(ch)
                 self.version += 1
+        self.title_dirty.set()
         self.save()
+
+    # ---- terminal title -----------------------------------------------------
+
+    def unseen(self) -> tuple:
+        """How many messages from others the page hasn't shown as read, and whether one
+        of them is addressed to you."""
+        me = self.ident.id
+        msgs = [m for m in self.store.unread(me, self.current()) if m.get("type", "msg") == "msg"]
+        return len(msgs), any(is_addressed_to(m, me, self.ident.name) for m in msgs)
+
+    def update_title(self) -> None:
+        self.title.set(counted(WEB_TITLE, *self.unseen()))
+
+    def watch_title(self) -> None:
+        """Keep the title's count current and, with --bell, ring when a message for you
+        arrives (Termux vibrates, tmux flags the window)."""
+        tailers = {ch: Tailer(self.store, ch) for ch in self.current() if self.store.channel_exists(ch)}
+        self.update_title()
+        while not self.stop.wait(TITLE_SECONDS):
+            try:
+                changed = self.title_dirty.is_set()
+                self.title_dirty.clear()
+                self.scan_channels()
+                chans = self.current()
+                for ch in chans:
+                    if ch not in tailers and self.store.channel_exists(ch):
+                        tailers[ch] = Tailer(self.store, ch, after=self.joined_at.get(ch, 0))
+                for ch in list(tailers):
+                    if ch not in chans:
+                        del tailers[ch]
+                ring = False
+                for t in tailers.values():
+                    for m in t.poll():
+                        changed = True
+                        if (m.get("from") != self.ident.id and m.get("type", "msg") == "msg"
+                                and is_addressed_to(m, self.ident.id, self.ident.name)):
+                            ring = True
+                if changed and not self.stop.is_set():
+                    self.update_title()
+                if ring and self.ring:
+                    self.title.bell()
+            except Exception as e:  # the title is a nicety; keep serving
+                print(f"crosstalk web: couldn't update the terminal title: {e!r}", file=sys.stderr)
 
     # ---- views --------------------------------------------------------------
 
@@ -428,6 +482,7 @@ def make_handler(app: WebApp, *, loopback: bool):
             upto = min(upto, app.store.last_id(ch))
             if upto > 0:
                 app.store.set_cursor(ch, app.ident.id, upto)
+                app.title_dirty.set()
             self._json(200, {"channel": ch, "read": app.store.get_cursor(ch, app.ident.id) or 0})
 
         def _post_join(self, data: dict) -> None:
@@ -513,9 +568,10 @@ def open_url(url: str) -> None:
 
 
 def serve_web(store: Store, channels: list, *, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
-              name: str | None = None, new_token: bool = False, open_browser: bool = False) -> int:
+              name: str | None = None, new_token: bool = False, open_browser: bool = False,
+              bell: bool = False) -> int:
     token = load_token(store, new=new_token)
-    app = WebApp(store, channels, name=name, token=token)
+    app = WebApp(store, channels, name=name, token=token, bell=bell)
     loopback = is_loopback(host)
     cls = _Server6 if ":" in host else _Server
     try:
@@ -534,6 +590,10 @@ def serve_web(store: Store, channels: list, *, host: str = "127.0.0.1", port: in
               "and the traffic isn't encrypted.", flush=True)
     app.save()
     threading.Thread(target=app.heartbeat, daemon=True).start()
+    watcher = None
+    if app.title.enabled or (bell and app.title.tty):
+        watcher = threading.Thread(target=app.watch_title, daemon=True)
+        watcher.start()
     if open_browser:
         open_url(url)
 
@@ -554,4 +614,7 @@ def serve_web(store: Store, channels: list, *, host: str = "127.0.0.1", port: in
         app.stop.set()
         httpd.server_close()
         app.save()
+        if watcher:
+            watcher.join(3)  # so it can't set the title again after it's restored
+        app.title.restore()
     return 0
