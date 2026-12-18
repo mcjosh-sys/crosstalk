@@ -182,6 +182,15 @@ def cmd_chat(store: Store, args) -> int:
     return Chat(store, chans, name=args.name, bell=args.bell).run()
 
 
+def cmd_web(store: Store, args) -> int:
+    from .web import DEFAULT_PORT, serve_web
+
+    chans = [_channel(c) for c in args.channels]
+    port = DEFAULT_PORT if args.port is None else args.port
+    return serve_web(store, chans, host=args.host, port=port, name=args.name,
+                     new_token=args.new_token, open_browser=args.open)
+
+
 def cmd_who(store: Store, args) -> int:
     ident = _identity(store, args)
     ch = _channel(args.channel) if args.channel else None
@@ -428,6 +437,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--bell", action="store_true",
                    help="ring the terminal bell when a message is addressed to you (Termux vibrates)")
     s.set_defaults(func=cmd_chat)
+
+    s = sub.add_parser("web", help="serve a web page for reading and replying from a browser")
+    s.add_argument("channels", nargs="*", help="channels to show (default: every channel)")
+    s.add_argument("--host", default="127.0.0.1",
+                   help="address to listen on (default 127.0.0.1: this device only)")
+    s.add_argument("--port", type=int, help="port (default 7600)")
+    s.add_argument("--name", help="display name for the page")
+    s.add_argument("--new-token", action="store_true", help="replace the access token; old links stop working")
+    s.add_argument("--open", action="store_true", help="open the page in a browser")
+    s.set_defaults(func=cmd_web)
 
     s = sub.add_parser("who", parents=[who_as, js], help="list connected clients")
     s.add_argument("-c", "--channel")

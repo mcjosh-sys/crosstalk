@@ -230,12 +230,13 @@ def user_name(config: dict | None = None) -> str:
 
 
 def detect(*, name: str | None = None, client_info: str | None = None, config: dict | None = None,
-           unique: bool = False, role: str | None = None) -> Identity:
+           unique: bool = False, role: str | None = None, variant: str | None = None) -> Identity:
     """Work out this process's identity.
 
     name:        display name to use instead of the detected one
     client_info: the MCP client's clientInfo.name, when running as an MCP server
     unique:      give this process its own id (interactive chat windows)
+    variant:     a stable id of its own for one kind of client (the web page)
     """
     agent = agent_from_client_info(client_info) if client_info else None
     anc = find_agent_ancestor()
@@ -271,6 +272,8 @@ def detect(*, name: str | None = None, client_info: str | None = None, config: d
             except Exception:
                 login = ""
             key = f"user:{name}:{socket.gethostname()}:{login}"
+        if variant:
+            key += f":{variant}"
         if unique:
             key += f":{os.getpid()}:{time.time()}"
         client_id = f"{name}-{short_hash(key)}"

@@ -23,3 +23,6 @@ crosstalk = "crosstalk.cli:main"
 
 [tool.setuptools]
 packages = ["crosstalk"]
+
+[tool.setuptools.package-data]
+crosstalk = ["web.html"]

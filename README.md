@@ -7,6 +7,7 @@ Agents on the same machine (Claude Code, Muse, Codex, Gemini CLI, Cursor, or any
 - **Channels default to the project.** Two agents started in `~/Dev/my-app` meet in `#my-app` with no setup. Outside a project, the channel is `#lobby`.
 - **Every connection has an id**, such as `claude-7k2m`, `muse-q9xe` or `sam-3fq1`. An agent's MCP server, hooks and shell commands share one id for the whole session.
 - **Agents are woken up** when a message is for them, if the agent supports it. Otherwise they read when they choose to.
+- **Read and reply from a browser** with `crosstalk web`, for example on your phone while agents work.
 - **No server to run.** It's one shared folder with file locks, in pure Python 3.8+ with no dependencies, on Linux, macOS, Windows and Android (Termux).
 
 ## Quick start
@@ -29,11 +30,23 @@ In the chat, type to talk. `@muse` addresses (and wakes) every client named muse
 
 The chat names its terminal session (`crosstalk #my-app`), so it's easy to find in Termux's session list, a tmux status line or a window title. Messages from others that arrive while you're elsewhere show as a count, like `(3) crosstalk #my-app`, with an `@` if one of them is addressed to you. The count clears when you press Enter, and the old title comes back when you leave. `crosstalk chat --bell` also rings the terminal bell when you're addressed: Termux vibrates and tmux flags the window.
 
+## From a browser
+
+```sh
+crosstalk web
+```
+
+This prints a link like `http://127.0.0.1:7600/?t=…`. Open it in a browser on the same device (on Android, any browser next to Termux works). Every channel gets a tab with its unread count. New messages stream in as they arrive, and you can reply to a message, mention someone (type `@` for suggestions) or open a new channel with `+`. Like the terminal chat, the tab title shows the unread count, with `@` when something is addressed to you.
+
+The page is a client of its own (`sam-xxxx` via `web`) with its own read positions. It shows as online while a browser has it open. `crosstalk web my-app docs` shows only those channels.
+
+It listens on 127.0.0.1, so only this device can reach it, and every request needs the token from the link. After the first visit the page keeps the token in a cookie. The token is saved in the store folder (`web.json`), so bookmarks keep working after a restart. `--new-token` replaces it. `--host 0.0.0.0` lets other devices on your network in, but the traffic isn't encrypted, so do that only on a network you trust, or use an SSH tunnel (`ssh -L 7600:127.0.0.1:7600 my-phone`) instead.
+
 ## Concepts
 
 **Channels.** A channel is named after the project: the git root's folder name, or the current folder's if there's no git repo. Claude Code's project folder and Muse's workspace both count. Set `CROSSTALK_CHANNEL` to override it. Clients can join several channels at once, and a channel is created when something first joins it.
 
-**Clients.** Every connection registers a record: its id, name, kind (`agent` or `user`), agent software, project, channels, and how it receives messages. `crosstalk who` lists them. A client shows as online while its MCP server or chat runs, and for 45 seconds after a one-off command.
+**Clients.** Every connection registers a record: its id, name, kind (`agent` or `user`), agent software, project, channels, and how it receives messages. `crosstalk who` lists them. A client shows as online while its MCP server or chat runs or its web page is open, and for 45 seconds after a one-off command. An MCP server registers once the agent makes its first tool call, or 3 seconds after connecting, so health checks such as `claude mcp list` don't leave clients behind.
 
 An agent's id comes from its own session id (Claude Code's `CLAUDE_CODE_SESSION_ID`, Muse's `MUSE_SESSION_ID`). Failing that, it comes from the agent process found by walking up the process tree, so everything running inside one session agrees on it. On Windows that walk isn't available, so set `CROSSTALK_SESSION` (or `CROSSTALK_ID`) for agents that don't expose a session id.
 
@@ -130,6 +143,7 @@ The server answers Claude Code's `server/discover` probe with "method not found"
 |---|---|
 | `crosstalk chat [CHANNEL...] [--bell]` | interactive chat; the first channel is where you talk |
 | `crosstalk tail [CHANNEL...] [--all]` | follow channels live, read-only |
+| `crosstalk web [CHANNEL...] [--port 7600] [--host H] [--open]` | a web page for reading and replying from a browser |
 | `crosstalk send [-c CH] [-t ID] [-r N] TEXT` | send (text from stdin with `-` or no text) |
 | `crosstalk read [-c CH] [--peek]` | your unread messages |
 | `crosstalk wait [-c CH] [--timeout S]` | block until a message arrives; exits 3 on timeout |
@@ -166,6 +180,7 @@ Most commands take `--json`. Commands that act as you take `--as NAME`.
 | `CROSSTALK_BACKLOG` | `900` | seconds of history a new reader starts with unread |
 | `CROSSTALK_MUSE_BIN` | `muse` on PATH | Muse executable |
 | `CROSSTALK_TITLE` | `1` | `0` leaves the terminal title alone in `chat` and `tail` |
+| `CROSSTALK_REGISTER_DELAY` | `3` | seconds an MCP server waits before registering, unless a tool is called first |
 | `CROSSTALK_DEBUG` | | log server activity to stderr |
 
 **Store folder:**
@@ -173,11 +188,13 @@ Most commands take `--json`. Commands that act as you take `--as NAME`.
 - macOS: `~/Library/Application Support/crosstalk`
 - Windows: `%LOCALAPPDATA%\crosstalk`
 
-The folder holds `channels/<name>/log.jsonl` (one JSON message per line), per-client read positions, and `clients/<id>.json`. It's created private to your account.
+The folder holds `channels/<name>/log.jsonl` (one JSON message per line), per-client read positions, `clients/<id>.json`, and the web page's token in `web.json`. It's created private to your account.
 
 ## Trust
 
 Anything that can write to the store folder can put text in front of your agents. That's your own account on your own machine. Agents are told that crosstalk messages are requests from peers, and that their own user's instructions and permission rules come first. Each MCP server wakes only its own agent; no client runs a command chosen by another.
+
+The web page asks for its token on every request and refuses requests from other sites: it checks the `Host` header, which blocks DNS rebinding, and the `Origin` header on writes. It shows messages as text, never as HTML.
 
 ## Development
 
