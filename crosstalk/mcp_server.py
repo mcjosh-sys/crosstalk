@@ -32,6 +32,9 @@ READ_LIMIT = 50
 DEFAULT_WAIT = 120
 MAX_WAIT = 1500  # below Claude Code's 30-minute idle limit for stdio tool calls
 PROGRESS_SECONDS = 10
+# Clients like `claude mcp list` start the server only to check that it answers. Waiting
+# this long (or for the first tool call) before registering keeps them out of `who`.
+REGISTER_DELAY = 3.0
 KNOWN_METHODS = {"initialize", "ping", "tools/list", "tools/call", "resources/list", "resources/templates/list",
                  "prompts/list"}
 
@@ -39,6 +42,13 @@ KNOWN_METHODS = {"initialize", "ping", "tools/list", "tools/call", "resources/li
 def debug(*parts) -> None:
     if os.environ.get("CROSSTALK_DEBUG"):
         log(*parts)
+
+
+def register_delay() -> float:
+    try:
+        return max(0.0, float(os.environ.get("CROSSTALK_REGISTER_DELAY", REGISTER_DELAY)))
+    except ValueError:
+        return REGISTER_DELAY
 
 
 class McpServer:
@@ -67,6 +77,9 @@ class McpServer:
         self.active_waits = 0
         self.worthy: set = set()
         self.watcher = None
+        self.registered = threading.Event()
+        self.reg_lock = threading.Lock()
+        self._closed = False
 
     # ---- transport ----------------------------------------------------------
 
@@ -163,10 +176,9 @@ class McpServer:
             self.default = check_name(slug(self.opt_channel) or self.opt_channel, "channel name") \
                 if self.opt_channel else default_channel()
             self.waker = resolve_waker(self.opt_wake, self.ident, self.notify)
-            self._register()
+            # Nothing is written yet: see REGISTER_DELAY.
             self.watcher = threading.Thread(target=self._watch, daemon=True)
             self.watcher.start()
-            debug(f"connected as {self.ident.id} to #{self.default}, wake={self.waker.kind}")
         caps: dict = {"tools": {"listChanged": False}}
         if self.ident.agent == "claude":
             caps["experimental"] = {"claude/channel": {}}
@@ -176,6 +188,20 @@ class McpServer:
             "serverInfo": {"name": "crosstalk", "version": __version__},
             "instructions": self._instructions(),
         }
+
+    def _ensure_registered(self) -> bool:
+        """Register the client unless that's done already. False once the server is closing."""
+        if self.registered.is_set():
+            return True
+        with self.reg_lock:
+            if self.registered.is_set():
+                return True
+            if self._closed:
+                return False
+            self._register()
+            self.registered.set()
+        debug(f"connected as {self.ident.id} to #{self.default}, wake={self.waker.kind}")
+        return True
 
     def _register(self) -> None:
         ident = self.ident
@@ -249,13 +275,14 @@ class McpServer:
         self._remember_mtime()
 
     def shutdown(self) -> None:
-        if getattr(self, "_closed", False):
-            return
-        self._closed = True
+        with self.reg_lock:
+            if self._closed:
+                return
+            self._closed = True
         self.stop.set()
         with self.new_msgs:
             self.new_msgs.notify_all()
-        if self.ident is not None:
+        if self.registered.is_set():
             try:
                 self._heartbeat(connected=False)
             except Exception as e:
@@ -263,7 +290,25 @@ class McpServer:
 
     # ---- watcher ------------------------------------------------------------
 
+    def _wait_to_register(self) -> bool:
+        deadline = time.monotonic() + register_delay()
+        while not self.registered.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                try:
+                    if not self._ensure_registered():
+                        return False
+                except Exception as e:
+                    log("couldn't register:", repr(e))
+                    deadline = time.monotonic() + 5
+                continue
+            if self.stop.wait(min(left, 0.1)):
+                return False
+        return True
+
     def _watch(self) -> None:
+        if not self._wait_to_register():
+            return
         tailers: dict = {}
         streaks: dict = {}
         last_beat = time.time()
@@ -482,6 +527,8 @@ class McpServer:
             return
         progress = (params.get("_meta") or {}).get("progressToken")
         try:
+            if not self._ensure_registered():
+                raise CrosstalkError("the crosstalk server is shutting down")
             text = handler(args, request_id=mid, progress=progress)
             self._reply(mid, {"content": [{"type": "text", "text": text}]})
         except CrosstalkError as e:

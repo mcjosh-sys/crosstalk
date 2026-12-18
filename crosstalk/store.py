@@ -26,6 +26,7 @@ from .util import (
     IS_WINDOWS,
     NAME_RE,
     CrosstalkError,
+    ID_ALPHABET,
     FileLock,
     check_name,
     data_dir,
@@ -45,6 +46,8 @@ DEFAULT_BACKLOG_SECONDS = 15 * 60
 # e-mail addresses don't count as mentions.
 MENTION_RE = re.compile(r"(?:^|(?<=[\s(\[{,;:]))@([A-Za-z0-9][A-Za-z0-9._-]*)", re.M)
 BROADCAST_NAMES = ("all", "everyone", "here")
+# A generated client id: the client's name, a dash and a four-character hash.
+ID_RE = re.compile(r"^(.+)-[" + ID_ALPHABET + r"]{4}$")
 
 
 def extract_mentions(body: str) -> list:
@@ -216,7 +219,7 @@ class Store:
         recipients = normalize_recipients(to)
         if type == "msg":
             for name in extract_mentions(body):
-                if name not in recipients:
+                if not self._covered(name, recipients):
                     recipients.append(name)
         if reply_to is not None:
             try:
@@ -243,6 +246,26 @@ class Store:
                 msg["reply_to"] = reply_to
             self._append(d / "log.jsonl", msg)
         return msg
+
+    def _name_of(self, recipient: str):
+        """The client name behind a client id, or None if it doesn't look like an id."""
+        try:
+            rec = self.get_client(recipient)
+        except CrosstalkError:
+            rec = None
+        if rec and rec.get("name") and rec["name"] != recipient:
+            return rec["name"]
+        m = ID_RE.match(recipient)
+        return m.group(1) if m else None
+
+    def _covered(self, mention: str, recipients: list) -> bool:
+        """Whether an @mention adds nobody new: it's listed already, it's the name of a
+        listed id ("@claude" next to claude-yv6y), or it's an id whose name is listed."""
+        if mention in recipients:
+            return True
+        if any(self._name_of(r) == mention for r in recipients):
+            return True
+        return self._name_of(mention) in recipients
 
     def _append(self, log: Path, msg: dict) -> None:
         line = (json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")

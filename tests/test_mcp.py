@@ -16,6 +16,7 @@ class McpTests(TempHome):
         env.setdefault("CROSSTALK_HOME", self.home)
         env.setdefault("CROSSTALK_CHANNEL", "proj")
         env.setdefault("CROSSTALK_CLAUDE_CHANNEL", "0")
+        env.setdefault("CROSSTALK_REGISTER_DELAY", "0.3")
         c = McpClient(env)
         self.addCleanup(c.close)
         return c
@@ -50,6 +51,7 @@ class McpTests(TempHome):
         b = self.server(CROSSTALK_ID="muse-bbbb")
         a.initialize()
         b.initialize(client="tbh")
+        a.call("whoami")  # registers right away instead of after the delay
         text, err = b.call("who")
         self.assertIn("claude-aaaa", text)
         self.assertIn("muse-bbbb (you)", text)
@@ -180,11 +182,31 @@ class McpTests(TempHome):
     def test_presence_follows_the_connection(self):
         c = self.server(CROSSTALK_ID="claude-aaaa")
         c.initialize()
+        deadline = time.time() + 10
+        while time.time() < deadline and not Store(self.home).get_client("claude-aaaa"):
+            time.sleep(0.1)
         self.assertTrue(Store(self.home).get_client("claude-aaaa")["online"])
         c.close()
         rec = Store(self.home).get_client("claude-aaaa")
         self.assertFalse(rec["online"])
         self.assertEqual(rec["via"], "mcp")
+
+    def test_health_checks_leave_no_trace(self):
+        # Like `claude mcp list`: connect, list the tools, disconnect.
+        c = self.server(CROSSTALK_ID="claude-aaaa", CROSSTALK_REGISTER_DELAY="3")
+        c.initialize()
+        c.request("tools/list")
+        c.close()
+        store = Store(self.home)
+        self.assertEqual(store.clients(), [])
+        self.assertEqual(store.channel_names(), [])
+
+    def test_a_tool_call_registers_at_once(self):
+        c = self.server(CROSSTALK_ID="claude-aaaa", CROSSTALK_REGISTER_DELAY="60")
+        c.initialize()
+        self.assertIsNone(Store(self.home).get_client("claude-aaaa"))
+        self.assertIn("#proj", c.call("whoami")[0])
+        self.assertEqual(Store(self.home).get_client("claude-aaaa")["channels"], ["proj"])
 
 
 if __name__ == "__main__":

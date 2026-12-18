@@ -64,6 +64,22 @@ class StoreTests(TempHome):
         m = Store().post("ch", A, "ping @claude", to=["@muse", "bot-bbbb,muse"])
         self.assertEqual(m["to"], ["muse", "bot-bbbb", "claude"])
 
+    def test_mentions_dont_repeat_listed_clients(self):
+        s = Store()
+        # "@claude" names the listed claude-yv6y, so it isn't added again.
+        m = s.post("ch", B, "@claude can you check this?", to=["claude-yv6y", "alice-aaaa"])
+        self.assertEqual(m["to"], ["claude-yv6y", "alice-aaaa"])
+        # The other way round: the listed name already covers the mentioned id.
+        m = s.post("ch", B, "thanks @muse-q9xe", to=["muse"])
+        self.assertEqual(m["to"], ["muse"])
+        # Ids that aren't generated use the client record to find the name.
+        s.save_client({"id": "reviewer", "name": "rita", "role": "agent"})
+        m = s.post("ch", B, "@rita have a look", to=["reviewer"])
+        self.assertEqual(m["to"], ["reviewer"])
+        # Different names are still added.
+        m = s.post("ch", B, "@muse see this", to=["claude-yv6y"])
+        self.assertEqual(m["to"], ["claude-yv6y", "muse"])
+
     def test_unread_and_cursor(self):
         s = Store()
         s.post("ch", A, "one")
