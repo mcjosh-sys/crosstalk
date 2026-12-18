@@ -7,8 +7,10 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
 from . import __version__
+from .files import MAX_FILES, human_size
 from .fmt import agent_batch, ago, client_line, paint, render, unicode_ok, use_color
 from .identity import default_channel, detect, hostname, project_dir
 from .store import Store, Tailer
@@ -84,7 +86,8 @@ def _print_msgs(msgs: list, ident, as_json: bool, more: int = 0) -> None:
 
 def cmd_send(store: Store, args) -> int:
     text = " ".join(args.message)
-    if not args.message or args.message == ["-"]:
+    files = [Path(f).expanduser() for f in args.file or []]
+    if args.message == ["-"] or (not args.message and not files):
         if sys.stdin.isatty():
             raise CrosstalkError("nothing to send: give the message as arguments or on stdin")
         text = sys.stdin.read()
@@ -95,7 +98,7 @@ def cmd_send(store: Store, args) -> int:
         orig = store.get_message(ch, args.reply_to)
         if orig and orig.get("from") != ident.id:
             to = [orig["from"]]
-    msg = store.post(ch, ident.sender(), text, to=to, reply_to=args.reply_to)
+    msg = store.post(ch, ident.sender(), text, to=to, reply_to=args.reply_to, files=files)
     _touch(store, ident, [ch])
     if args.json:
         print(json.dumps(msg, ensure_ascii=False))
@@ -103,6 +106,8 @@ def cmd_send(store: Store, args) -> int:
     others = [c for c in store.clients() if c["online"] and c["id"] != ident.id and ch in (c.get("channels") or [])]
     line = f"sent #{ch} {msg['id']} as {ident.id}" + (f" to {', '.join(msg['to'])}" if msg.get("to") else "")
     print(line)
+    for a in msg.get("attachments") or []:
+        print(f"  attached {a['name']} ({human_size(a['size'])})")
     if not others:
         print(f"(nobody else is connected to #{ch} right now)", file=sys.stderr)
     return 0
@@ -434,6 +439,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-c", "--channel", help="channel (default: this project's)")
     s.add_argument("-t", "--to", action="append", metavar="ID", help="address a client id or name (repeatable)")
     s.add_argument("-r", "--reply-to", type=int, metavar="N", help="answer message N (addresses its sender)")
+    s.add_argument("-f", "--file", action="append", metavar="PATH",
+                   help=f"attach a file (repeatable, up to {MAX_FILES}); the text can then be left out")
     s.set_defaults(func=cmd_send)
 
     s = sub.add_parser("read", parents=[who_as, js], help="show your unread messages and mark them read")

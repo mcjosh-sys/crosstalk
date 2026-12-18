@@ -5,8 +5,9 @@ import textwrap
 import threading
 import time
 import unittest
+from pathlib import Path
 
-from helpers import McpClient, TempHome
+from helpers import McpClient, TempHome, png_bytes
 
 from crosstalk.store import Store
 
@@ -149,6 +150,29 @@ class McpTests(TempHome):
         self.assertEqual(r.stdout.strip(), "removed claude-aaaa from #side")
         until(lambda: "#side" not in c.call("whoami")[0])
         self.assertIn("#proj", c.call("whoami")[0])
+
+    def test_send_and_receive_files(self):
+        c = self.server(CROSSTALK_ID="claude-aaaa", CROSSTALK_CLAUDE_CHANNEL="1", CLAUDE_PROJECT_DIR=self.home)
+        c.initialize()
+        Path(self.home, "shot.png").write_bytes(png_bytes(30, 20))
+        text, err = c.call("send", body="here's the screenshot", files=["shot.png"])  # relative to the project
+        self.assertFalse(err, text)
+        self.assertIn("Attached shot.png.", text)
+        a = Store(self.home).messages("proj")[-1]["attachments"][0]
+        self.assertEqual((a["name"], a["width"]), ("shot.png", 30))
+        text, err = c.call("send", body="x", files=["/no/such/file.png"])
+        self.assertTrue(err)
+        self.assertIn("no file at /no/such/file.png", text)
+        # What others attach arrives with each file's path.
+        r = self.cli("send", "-c", "proj", "@claude check this", "-f", str(Path(self.home, "shot.png")),
+                     CROSSTALK_ID="sam-cccc", CROSSTALK_ROLE="user")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        n = c.wait_notification("notifications/claude/channel", timeout=10)
+        self.assertIsNotNone(n)
+        content = n["params"]["content"]
+        self.assertTrue(content.startswith("@claude check this\nAttached: shot.png (image/png, 30x20"), content)
+        self.assertTrue(Path(content.rsplit(" at ", 1)[1]).is_file())
+        self.assertIn("Attached: shot.png", c.call("history")[0])
 
     def test_claude_channel_push(self):
         c = self.server(CROSSTALK_ID="claude-aaaa", CROSSTALK_CLAUDE_CHANNEL="1")

@@ -1,7 +1,8 @@
 import json
 import unittest
+from pathlib import Path
 
-from helpers import TempHome
+from helpers import TempHome, png_bytes
 
 
 class CliTests(TempHome):
@@ -50,6 +51,20 @@ class CliTests(TempHome):
         self.assertEqual(r.returncode, 2)
         self.assertIn("--yes", r.stderr)
         self.assertIn("archived 3", self.cli("clear", "proj", "--yes").stdout)
+
+    def test_send_files(self):
+        shot = Path(self.home, "shot.png")
+        shot.write_bytes(png_bytes(30, 20))
+        sam = dict(CROSSTALK_ID="sam-aaaa", CROSSTALK_ROLE="user")
+        r = self.cli("send", "-c", "proj", "-f", str(shot), **sam)  # no text needed
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("attached shot.png", r.stdout)
+        r = self.cli("read", "-c", "proj", CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent")
+        self.assertIn("Attached: shot.png (image/png, 30x20", r.stdout)
+        self.assertIn(str(Path(self.home, "channels", "proj", "files").resolve()), r.stdout)
+        r = self.cli("send", "-c", "proj", "see", "--file", str(Path(self.home, "nope.png")), **sam)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no file at", r.stderr)
 
     def test_add_and_remove_agents(self):
         self.cli("join", "proj", CROSSTALK_ID="bot-bbbb", CROSSTALK_NAME="bot", CROSSTALK_ROLE="agent")

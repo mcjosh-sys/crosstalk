@@ -20,7 +20,7 @@ import subprocess
 import sys
 from typing import Callable
 
-from .fmt import event_text, wake_text
+from .fmt import body_for_agent, event_text, wake_text
 from .identity import Identity, find_agent_ancestor
 from .store import is_addressed_to
 from .util import CrosstalkError
@@ -158,7 +158,7 @@ class ClaudeChannelWaker(Waker):
                 meta["to"] = ",".join(m["to"])
             if m.get("reply_to"):
                 meta["reply_to"] = str(m["reply_to"])
-            content = m.get("body", "") if m.get("type", "msg") == "msg" else event_text(m)
+            content = body_for_agent(m) if m.get("type", "msg") == "msg" else event_text(m)
             self.notify("notifications/claude/channel", {"content": content, "meta": meta})
         if more:
             self.notify("notifications/claude/channel", {

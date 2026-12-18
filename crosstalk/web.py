@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import html
 import json
+import mimetypes
 import os
 import secrets
 import shutil
@@ -32,9 +33,10 @@ import unicodedata
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import __version__
+from .files import MAX_FILES, TEXT_EXTS, describe, display_name, extension, human_size, image_info, kind, max_file_bytes
 from .identity import detect, hostname, project_dir
 from .store import HEARTBEAT_SECONDS, Store, Tailer, is_addressed_to, next_streak
 from .term import WEB_TITLE, TerminalTitle, counted
@@ -52,6 +54,9 @@ SEARCH_LIMIT = 50
 SNIPPET = 240  # characters of context around a search match
 MAX_TOPIC = 300
 PEOPLE_DAYS = 3  # offline members of the page's channels stay listed this long
+UPLOAD_SECONDS = 6 * 3600  # an uploaded file waits this long for the message it's attached to
+MAX_PENDING = 40  # uploaded files waiting for their message
+FILE_CSP = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox"
 LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
 MIN_PASSWORD = 8
 MAX_LOGIN_REQUEST = 4096
@@ -270,6 +275,10 @@ class WebApp:
         self.ring = bell
         self.title_dirty = threading.Event()
         self._last_scan = time.monotonic()
+        # Files the page uploaded for a message it hasn't sent yet: token -> path, name, time.
+        self.uploads: dict = {}
+        self.uploads_dir = store.root / "uploads"
+        self.prune_uploads()
 
     # ---- presence -----------------------------------------------------------
 
@@ -312,9 +321,82 @@ class WebApp:
         self.save()
 
     def heartbeat(self) -> None:
+        beats = 0
         while not self.stop.wait(HEARTBEAT_SECONDS):
             self.scan_channels(force=True)
             self.save()
+            beats += 1
+            if beats % 40 == 0:  # every 10 minutes
+                self.prune_uploads()
+
+    # ---- uploads ------------------------------------------------------------
+
+    def stage_upload(self, stream, length: int, name: str) -> dict:
+        """Save an uploaded file until the message it's for is sent."""
+        with self.lock:
+            if len(self.uploads) >= MAX_PENDING:
+                raise CrosstalkError("too many files are waiting to be sent; send or remove some first")
+        name = display_name(name)
+        token = secrets.token_hex(16)
+        self.uploads_dir.mkdir(mode=0o700, exist_ok=True)
+        path = self.uploads_dir / token
+        left = length
+        try:
+            with open(path, "wb") as f:
+                while left > 0:
+                    chunk = stream.read(min(256 * 1024, left))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    left -= len(chunk)
+            if left:
+                raise CrosstalkError("the upload was cut short")
+            rec = describe(path, name)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        with self.lock:
+            self.uploads[token] = {"path": path, "name": name, "time": time.time()}
+        return dict(rec, upload=token, kind=kind(rec))
+
+    def staged(self, tokens) -> list:
+        """The (path, name) of uploaded files, for attaching them to a message."""
+        if not isinstance(tokens, list) or not all(isinstance(t, str) for t in tokens):
+            raise CrosstalkError("files must be a list of uploads")
+        if len(tokens) > MAX_FILES:
+            raise CrosstalkError(f"a message takes up to {MAX_FILES} files")
+        out = []
+        with self.lock:
+            for t in dict.fromkeys(tokens):
+                up = self.uploads.get(t)
+                if not up or not up["path"].exists():
+                    raise CrosstalkError("a file is no longer waiting on the server; attach it again")
+                out.append((up["path"], up["name"]))
+        return out
+
+    def discard_uploads(self, tokens, delete: bool = True) -> None:
+        with self.lock:
+            for t in tokens if isinstance(tokens, list) else []:
+                up = self.uploads.pop(t, None) if isinstance(t, str) else None
+                if up and delete:
+                    up["path"].unlink(missing_ok=True)
+
+    def prune_uploads(self) -> None:
+        """Drop uploads nobody sent. Files left by a server that stopped go too, once old."""
+        cutoff = time.time() - UPLOAD_SECONDS
+        with self.lock:
+            self.discard_uploads([t for t, u in self.uploads.items() if u["time"] < cutoff])
+            mine = {u["path"].name for u in self.uploads.values()}
+        try:
+            leftovers = list(self.uploads_dir.iterdir())
+        except OSError:
+            return
+        for p in leftovers:
+            try:
+                if p.name not in mine and p.stat().st_mtime < cutoff:
+                    p.unlink()
+            except OSError:
+                pass
 
     # ---- channels -----------------------------------------------------------
 
@@ -393,7 +475,8 @@ class WebApp:
                     continue
                 body = m.get("body") or ""
                 at = body.lower().find(q)
-                if at == -1 and q not in m.get("from", "").lower():
+                names = " ".join(str(a.get("name", "")) for a in m.get("attachments") or [] if isinstance(a, dict))
+                if at == -1 and q not in m.get("from", "").lower() and q not in names.lower():
                     continue
                 start = max(0, at - SNIPPET // 3) if at > 0 else 0
                 snippet = body[start:start + SNIPPET]
@@ -463,6 +546,11 @@ class WebApp:
         out = dict(m)
         out["mine"] = m.get("from") == self.ident.id
         out["for_me"] = not out["mine"] and is_addressed_to(m, self.ident.id, self.ident.name)
+        if m.get("attachments"):
+            out["attachments"] = [
+                dict(a, kind=kind(a), url=f"/api/files/{quote(m['channel'])}/{quote(a['file'])}")
+                for a in m["attachments"] if isinstance(a, dict) and isinstance(a.get("file"), str)
+            ]
         return out
 
     def _tally(self, ch: str) -> tuple:
@@ -529,6 +617,7 @@ class WebApp:
             "follow_all": self.follow_all,
             "channels": chans,
             "clients": people,
+            "limits": {"file": max_file_bytes(), "files": MAX_FILES},
             "version": __version__,
         }
 
@@ -609,7 +698,7 @@ def make_handler(app: WebApp, *, loopback: bool):
             csp = ("default-src 'none'; "
                    f"script-src 'nonce-{nonce}'; "
                    "style-src 'unsafe-inline'; "
-                   "img-src data:; "
+                   "img-src 'self' data: blob:; "
                    "connect-src 'self'; "
                    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
             self._send(200, page.encode("utf-8"), "text/html; charset=utf-8",
@@ -656,6 +745,8 @@ def make_handler(app: WebApp, *, loopback: bool):
                     return self._search(query)
                 if url.path == "/api/events":
                     return self._events()
+                if url.path.startswith("/api/files/"):
+                    return self._file(url, query)
             except CrosstalkError as e:
                 return self._fail(400, str(e))
             return self._fail(404, "not found")
@@ -669,6 +760,8 @@ def make_handler(app: WebApp, *, loopback: bool):
                 return self._fail(401, "sign in first")
             if not self._same_origin():
                 return self._fail(403, "cross-site request")
+            if urlsplit(self.path).path == "/api/upload":
+                return self._upload()
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if ctype != "application/json":
                 return self._fail(415, "send JSON")
@@ -688,6 +781,7 @@ def make_handler(app: WebApp, *, loopback: bool):
                      "/api/join": self._post_join, "/api/leave": self._post_leave,
                      "/api/add": self._post_add, "/api/remove": self._post_remove,
                      "/api/topic": self._post_topic, "/api/resume": self._post_resume,
+                     "/api/discard": self._post_discard,
                      "/api/logout": self._post_logout}.get(urlsplit(self.path).path)
             if route is None:
                 return self._fail(404, "not found")
@@ -755,7 +849,11 @@ def make_handler(app: WebApp, *, loopback: bool):
 
         def _post_send(self, data: dict) -> None:
             ch = self._channel(data.get("channel"))
+            tokens = data.get("files") or []
+            files = app.staged(tokens)
             body = data.get("body")
+            if body is None and files:
+                body = ""
             if not isinstance(body, str):
                 raise CrosstalkError("the message is empty")
             to = data.get("to") or None
@@ -771,8 +869,77 @@ def make_handler(app: WebApp, *, loopback: bool):
                     to = [orig["from"]]
             if ch not in app.current():
                 app.join(ch)
-            msg = app.store.post(ch, app.ident.sender(), body, to=to, reply_to=reply_to)
+            msg = app.store.post(ch, app.ident.sender(), body, to=to, reply_to=reply_to, files=files,
+                                 move_files=True)
+            app.discard_uploads(tokens, delete=False)
             self._json(200, {"message": app.message(msg)})
+
+        def _post_discard(self, data: dict) -> None:
+            app.discard_uploads(data.get("uploads"))
+            self._json(200, {"discarded": True})
+
+        def _upload(self) -> None:
+            """A file for a message, as the raw request body; ?name= gives its name."""
+            name = (parse_qs(urlsplit(self.path).query).get("name") or [""])[0]
+            try:
+                length = int(self.headers.get("Content-Length") or -1)
+            except ValueError:
+                length = -1
+            if length < 0:
+                return self._fail(411, "send the file's length")
+            limit = max_file_bytes()
+            if length > limit:
+                self.close_connection = True
+                return self._fail(413, f"{display_name(name)} is {human_size(length)} and the limit is "
+                                       f"{human_size(limit)}")
+            try:
+                up = app.stage_upload(self.rfile, length, name)
+            except CrosstalkError as e:
+                self.close_connection = True
+                return self._fail(400, str(e))
+            self._json(200, up)
+
+        def _file(self, url, query) -> None:
+            """An attached file. Images and text show in the browser; anything else downloads.
+            Each response is sandboxed, so a file can't run script on the page's origin."""
+            parts = url.path.split("/")
+            if len(parts) != 5:
+                return self._fail(404, "no such file")
+            ch, file = unquote(parts[3]), unquote(parts[4])
+            try:
+                path = app.store.file_path(ch, file)
+            except CrosstalkError:
+                return self._fail(404, "no such file")
+            stored = file.split("-", 1)[1]
+            info = image_info(path)
+            if info:
+                ctype, inline = info[0], True
+            elif extension(stored) in TEXT_EXTS:
+                ctype, inline = "text/plain; charset=utf-8", True
+            else:
+                ctype, inline = mimetypes.guess_type(stored)[0] or "application/octet-stream", False
+            if "download" in query:
+                inline = False
+            name = display_name((query.get("name") or [stored])[0])
+            disposition = (f"{'inline' if inline else 'attachment'}; filename=\"{stored}\"; "
+                           f"filename*=UTF-8''{quote(name, safe='')}")
+            try:
+                f = open(path, "rb")
+            except OSError:
+                return self._fail(404, "no such file")
+            with f:
+                size = os.fstat(f.fileno()).st_size
+                self.send_response(200)
+                for k, v in {"Content-Type": ctype, "Content-Length": str(size), "Content-Disposition": disposition,
+                             "Cache-Control": "private, max-age=604800, immutable",
+                             "Content-Security-Policy": FILE_CSP, "X-Content-Type-Options": "nosniff",
+                             "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"}.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                try:
+                    shutil.copyfileobj(f, self.wfile, 256 * 1024)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
         def _post_read(self, data: dict) -> None:
             ch = self._channel(data.get("channel"))

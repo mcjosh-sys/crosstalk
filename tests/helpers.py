@@ -18,7 +18,33 @@ IDENTITY_VARS = (
     "CROSSTALK_CHANNEL", "CROSSTALK_WAKE", "CROSSTALK_WAKE_CMD", "CROSSTALK_WAKE_ON", "CROSSTALK_CLAUDE_CHANNEL",
     "CROSSTALK_BACKLOG", "CROSSTALK_LOOP_LIMIT", "CROSSTALK_MUSE_BIN", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE",
     "MUSE_SESSION_ID", "AI_AGENT", "CLAUDE_PROJECT_DIR", "CROSSTALK_REGISTER_DELAY", "CROSSTALK_TITLE",
+    "CROSSTALK_MAX_FILE_MB",
 )
+
+
+def png_bytes(width, height):
+    """A real (red) PNG image of that size."""
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = b"".join(b"\x00" + b"\xd0\x30\x30" * width for _ in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def jpeg_header(width, height, orientation=None):
+    """The start of a JPEG: an optional EXIF orientation, then the frame header."""
+    import struct
+    out = b"\xff\xd8"
+    if orientation:
+        tiff = b"MM\x00\x2a" + struct.pack(">I", 8) + struct.pack(">H", 1)
+        tiff += struct.pack(">HHIHH", 0x0112, 3, 1, orientation, 0) + struct.pack(">I", 0)
+        app1 = b"Exif\x00\x00" + tiff
+        out += b"\xff\xe1" + struct.pack(">H", len(app1) + 2) + app1
+    sof = struct.pack(">BHHB", 8, height, width, 3) + b"\x01\x22\x00\x02\x11\x01\x03\x11\x01"
+    return out + b"\xff\xc0" + struct.pack(">H", len(sof) + 2) + sof + b"\xff\xd9"
 
 
 def clean_env(**extra):

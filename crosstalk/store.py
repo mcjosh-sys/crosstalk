@@ -7,6 +7,7 @@ Layout under the data folder:
     channels/<name>/meta.json   topic, creation info, id offset after a clear
     channels/<name>/log.jsonl   the messages, one JSON object per line, append-only
     channels/<name>/cursors/<client-id>   the last message id that client has seen
+    channels/<name>/files/<id>-<name>     files attached to messages
     channels/<name>/.lock       serialises appends and cursor updates
 
 Message ids count up from 1 in each channel and survive `clear`.
@@ -18,10 +19,12 @@ import collections
 import json
 import os
 import re
+import shutil
 import time
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
+from .files import FILE_RE, MAX_FILES, check_source, describe, display_name, stored_name
 from .util import (
     IS_WINDOWS,
     NAME_RE,
@@ -207,15 +210,23 @@ class Store:
     # ---- messages -----------------------------------------------------------
 
     def post(self, channel: str, sender: dict, body: str, *, type: str = "msg",
-             to: Iterable | None = None, reply_to=None) -> dict:
+             to: Iterable | None = None, reply_to=None, files: Iterable | None = None,
+             move_files: bool = False) -> dict:
+        """Append a message. `files` are paths, or (path, name) pairs, to attach: they're
+        copied into the channel's files folder (moved, with move_files)."""
         body = (body or "").rstrip()
-        if type == "msg" and not body.strip():
+        sources = [(Path(f[0]), f[1]) if isinstance(f, (tuple, list)) else (Path(f), None) for f in files or ()]
+        if type == "msg" and not body.strip() and not sources:
             raise CrosstalkError("the message is empty")
         if len(body) > MAX_BODY:
             raise CrosstalkError(
                 f"the message is {len(body)} characters and the limit is {MAX_BODY}; "
-                "put long content in a file and send its path instead"
+                "attach long content as a file instead"
             )
+        if len(sources) > MAX_FILES:
+            raise CrosstalkError(f"that's {len(sources)} files and a message takes up to {MAX_FILES}")
+        for src, _ in sources:
+            check_source(src)
         recipients = normalize_recipients(to)
         if type == "msg":
             for name in extract_mentions(body):
@@ -229,23 +240,70 @@ class Store:
             if reply_to < 1:
                 reply_to = None
         d = self.ensure_channel(channel, by=sender["id"])
-        with FileLock(d / ".lock"):
-            msg = {
-                "id": self._last_id(d) + 1,
-                "ts": now_iso(),
-                "channel": channel,
-                "from": sender["id"],
-                "name": sender["name"],
-                "role": sender["role"],
-                "type": type,
-                "body": body,
-            }
-            if recipients:
-                msg["to"] = recipients
-            if reply_to:
-                msg["reply_to"] = reply_to
-            self._append(d / "log.jsonl", msg)
+        attachments = []
+        try:
+            for src, name in sources:
+                attachments.append(self.add_file(channel, src, name, move=move_files))
+            with FileLock(d / ".lock"):
+                msg = {
+                    "id": self._last_id(d) + 1,
+                    "ts": now_iso(),
+                    "channel": channel,
+                    "from": sender["id"],
+                    "name": sender["name"],
+                    "role": sender["role"],
+                    "type": type,
+                    "body": body,
+                }
+                if recipients:
+                    msg["to"] = recipients
+                if reply_to:
+                    msg["reply_to"] = reply_to
+                if attachments:
+                    msg["attachments"] = attachments
+                self._append(d / "log.jsonl", msg)
+        except BaseException:
+            for a in attachments:
+                Path(a["path"]).unlink(missing_ok=True)
+            raise
         return msg
+
+    # ---- files --------------------------------------------------------------
+
+    def files_dir(self, channel: str) -> Path:
+        return self.channel_dir(channel) / "files"
+
+    def add_file(self, channel: str, source, name: str | None = None, *, move: bool = False) -> dict:
+        """Copy a file into the channel's files folder and return its attachment record:
+        the stored file name, the name to show, size, type, image size and full path."""
+        src = Path(source)
+        check_source(src)
+        name = display_name(name or src.name)
+        d = self.files_dir(channel)
+        d.mkdir(parents=True, exist_ok=True)
+        dest = d / stored_name(name)
+        if move:
+            try:
+                os.replace(src, dest)
+            except OSError:  # another filesystem
+                shutil.copyfile(src, dest)
+                src.unlink(missing_ok=True)
+        else:
+            shutil.copyfile(src, dest)
+        if not IS_WINDOWS:
+            try:
+                os.chmod(dest, 0o600)
+            except OSError:
+                pass
+        return {"file": dest.name, **describe(dest, name), "path": str(dest.resolve())}
+
+    def file_path(self, channel: str, file: str) -> Path:
+        """Where an attached file is, given its stored name; refuses anything else."""
+        check_name(channel, "channel name")
+        p = self.files_dir(channel) / file if isinstance(file, str) and FILE_RE.match(file) else None
+        if p is None or not p.is_file():
+            raise CrosstalkError("no such file")
+        return p
 
     def _name_of(self, recipient: str):
         """The client name behind a client id, or None if it doesn't look like an id."""

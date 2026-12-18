@@ -6,6 +6,7 @@ import os
 import sys
 import threading
 import time
+from pathlib import Path
 
 from .fmt import client_line, paint, render, unicode_ok, use_color
 from .identity import detect, hostname, project_dir
@@ -20,6 +21,7 @@ Type a message and press Enter to send it to the current channel.
 Commands:
   /to ID[,ID...] TEXT    send TEXT addressed to those clients
   /reply N TEXT          answer message N in the current channel (addresses its sender)
+  /attach PATH [TEXT]    send a file, with TEXT if given (quote a path that has spaces)
   /c CHANNEL             switch the current channel (joins it if needed)
   /join CHANNEL...       join channels and switch to the first
   /leave CHANNEL         stop following a channel
@@ -56,6 +58,18 @@ class Printer:
             else:
                 sys.stdout.write(text + "\n")
             sys.stdout.flush()
+
+
+def _split_path(rest: str) -> tuple:
+    """A path (quoted if it has spaces) and the text after it."""
+    rest = rest.strip()
+    if rest[:1] in ("'", '"'):
+        end = rest.find(rest[0], 1)
+        if end == -1:
+            raise CrosstalkError("the path's closing quote is missing")
+        return rest[1:end], rest[end + 1:].strip()
+    path, _, text = rest.partition(" ")
+    return path, text.strip()
 
 
 def _merge_recent(store: Store, channels: list, n: int) -> list:
@@ -200,9 +214,9 @@ class Chat:
 
     # ---- commands -----------------------------------------------------------
 
-    def _send(self, text: str, to=None, reply_to=None) -> None:
+    def _send(self, text: str, to=None, reply_to=None, files=None) -> None:
         try:
-            self.store.post(self.current, self.ident.sender(), text, to=to, reply_to=reply_to)
+            self.store.post(self.current, self.ident.sender(), text, to=to, reply_to=reply_to, files=files)
         except CrosstalkError as e:
             self.note(f"-- {e}")
 
@@ -246,6 +260,11 @@ class Chat:
                 raise CrosstalkError(f"no message {num} in #{self.current}")
             to = [orig["from"]] if orig["from"] != self.ident.id else None
             self._send(text, to=to, reply_to=int(num))
+        elif cmd in ("attach", "file", "upload"):
+            path, text = _split_path(rest)
+            if not path:
+                raise CrosstalkError("usage: /attach PATH [TEXT]")
+            self._send(text, files=[Path(path).expanduser()])
         elif cmd in ("c", "switch", "go"):
             if not rest:
                 raise CrosstalkError("usage: /c CHANNEL")

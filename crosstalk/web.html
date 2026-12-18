@@ -353,7 +353,7 @@ kbd {
 .replybar span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .replybar b { color: var(--text); font-weight: 650; }
 .compose-box {
-  display: flex; align-items: flex-end; gap: 8px; padding: 5px 5px 5px 14px; background: var(--panel);
+  display: flex; align-items: flex-end; gap: 8px; padding: 5px 5px 5px 13px; background: var(--panel);
   border: 1px solid var(--line-strong); border-radius: 14px; box-shadow: var(--shadow-sm); transition: border-color .15s, box-shadow .15s;
 }
 .replybar:not([hidden]) + .compose-box { border-top-left-radius: 0; border-top-right-radius: 0; }
@@ -372,7 +372,80 @@ kbd {
 .send:active { transform: scale(.94); }
 .send:disabled { background: var(--active); color: var(--faint); cursor: default; transform: none; }
 .send .ic { stroke-width: 2.4; }
-.compose-hint { display: flex; gap: 14px; padding: 7px 4px 0; font-size: 11.5px; color: var(--faint); }
+.send.busy { animation: pulse 1s ease-in-out infinite; }
+.compose-hint { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 7px 4px 0; font-size: 11.5px; color: var(--faint); }
+.compose-box .attach { align-self: flex-end; margin-left: -8px; }
+.tray { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 8px; }
+.upl {
+  position: relative; flex: none; display: flex; align-items: center; gap: 9px; width: 228px; padding: 6px 4px 6px 6px;
+  border: 1px solid var(--line-strong); border-radius: 12px; background: var(--panel); overflow: hidden; box-shadow: var(--shadow-sm);
+}
+.upl .thumb { width: 40px; height: 40px; border-radius: 8px; object-fit: cover; flex: none; background: var(--hover); }
+.upl .lines { flex: 1; min-width: 0; line-height: 1.3; }
+.upl b { display: block; font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.upl small { display: block; font-size: 11.5px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.upl.err { border-color: var(--bad); }
+.upl.err small { color: var(--bad); }
+.upl .bar { position: absolute; left: 0; bottom: 0; height: 3px; width: 0; background: var(--accent); transition: width .2s, opacity .4s; }
+.upl.ready .bar { opacity: 0; }
+.ext-tile {
+  width: 40px; height: 40px; flex: none; border-radius: 9px; display: grid; place-items: center;
+  font: 700 10.5px/1 var(--mono); letter-spacing: .02em; color: #fff; background: hsl(var(--h, 240) var(--av-s) var(--av-l));
+}
+.atts { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 5px 0 2px; max-width: 100%; }
+.att-img {
+  display: block; padding: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--hover);
+  overflow: hidden; cursor: zoom-in; line-height: 0; max-width: 100%;
+}
+.att-img:hover { border-color: var(--line-strong); }
+.att-one img { display: block; max-width: 100%; max-height: 340px; width: auto; height: auto; min-width: 40px; min-height: 40px; }
+.att-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 150px)); gap: 4px; max-width: 100%; }
+.att-grid.two { grid-template-columns: repeat(2, minmax(0, 200px)); }
+.att-grid .att-img { border-radius: 8px; }
+.att-grid img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; }
+.att-img.broken { cursor: default; min-width: 160px; min-height: 60px; line-height: 1.4; padding: 10px; color: var(--muted); font-size: 12.5px; }
+.att-file {
+  display: flex; align-items: center; gap: 10px; width: 360px; max-width: 100%; padding: 7px 5px 7px 7px;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--panel);
+}
+.att-file .lines { flex: 1; min-width: 0; line-height: 1.35; }
+.att-file .fname { display: block; font-size: 14px; font-weight: 600; color: var(--text); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.att-file .fname:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.att-file .sub { font-size: 12px; color: var(--faint); }
+.pal-item .files { font-size: 12.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dropzone {
+  position: absolute; inset: 10px; z-index: 30; display: grid; place-items: center; pointer-events: none;
+  border: 2px dashed var(--accent); border-radius: 18px; background: color-mix(in srgb, var(--bg) 84%, transparent);
+  -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px);
+}
+.dropzone > div { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 20px; text-align: center; }
+.dropzone .ic { width: 38px; height: 38px; color: var(--accent); }
+.dropzone b { font-size: 17px; color: var(--accent); }
+.dropzone small { color: var(--muted); font-size: 13px; }
+.viewer {
+  position: fixed; inset: 0; z-index: 65; display: flex; align-items: center; justify-content: center;
+  background: rgba(6, 6, 12, .9); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px);
+}
+.viewer img {
+  max-width: calc(100vw - 32px); max-height: calc(100vh - 128px); max-height: calc(100dvh - 128px);
+  border-radius: 6px; box-shadow: 0 20px 60px rgba(0, 0, 0, .5); background: rgba(255, 255, 255, .04);
+}
+.v-bar {
+  position: absolute; top: 0; left: 0; right: 0; display: flex; align-items: center; gap: 4px; color: #fff;
+  padding: 10px 10px 24px 18px; padding-top: max(10px, env(safe-area-inset-top)); background: linear-gradient(rgba(0, 0, 0, .55), transparent);
+}
+.v-bar .icon-btn { color: rgba(255, 255, 255, .82); }
+.v-bar .icon-btn:hover { background: rgba(255, 255, 255, .13); color: #fff; }
+.v-title { flex: 1; min-width: 0; line-height: 1.3; }
+.v-title b { display: block; font-size: 14px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v-title small { font-size: 12px; color: rgba(255, 255, 255, .62); }
+.v-nav {
+  position: absolute; top: 50%; transform: translateY(-50%); width: 46px; height: 46px; border: 0; border-radius: 50%;
+  display: grid; place-items: center; background: rgba(255, 255, 255, .12); color: #fff; cursor: pointer;
+}
+.v-nav:hover { background: rgba(255, 255, 255, .22); }
+.v-nav.prev { left: 14px; }
+.v-nav.next { right: 14px; }
 .compose-hint kbd { margin-right: 3px; }
 .suggest {
   position: absolute; left: 16px; bottom: 100%; z-index: 20; width: min(420px, calc(100% - 32px)); max-height: 46vh; overflow-y: auto;
@@ -571,15 +644,19 @@ mark { background: color-mix(in srgb, var(--mention) 28%, transparent); color: i
       </div>
       <button id="jump" class="jump" type="button" hidden></button>
     </div>
+    <div id="dropzone" class="dropzone" hidden><div><span data-icon="upload"></span><b id="dropText">Drop files to attach</b><small>Images show in the channel; agents get each file's path.</small></div></div>
     <footer class="composer">
       <div id="banner" class="banner" role="status" hidden></div>
       <div id="suggest" class="suggest scroll" role="listbox" hidden></div>
       <div id="replyBar" class="replybar" hidden><span id="replyText"></span><button id="replyCancel" class="icon-btn sm" type="button" aria-label="Cancel reply" data-icon="x"></button></div>
+      <div id="tray" class="tray scroll" hidden></div>
       <div class="compose-box">
+        <button id="attachBtn" class="icon-btn attach" type="button" aria-label="Attach files" title="Attach files" data-icon="clip"></button>
+        <input id="fileInput" type="file" multiple hidden>
         <textarea id="input" rows="1" placeholder="Message" enterkeyhint="send" aria-label="Message"></textarea>
         <button id="sendBtn" class="send" type="button" aria-label="Send" title="Send" data-icon="send" disabled></button>
       </div>
-      <div class="compose-hint"><span><kbd>Enter</kbd>send</span><span><kbd>Shift Enter</kbd>new line</span><span><kbd>@</kbd>mention</span><span><kbd>/</kbd>commands</span><span><kbd class="mod-k">Ctrl K</kbd>search</span></div>
+      <div class="compose-hint"><span><kbd>Enter</kbd>send</span><span><kbd>Shift Enter</kbd>new line</span><span><kbd>@</kbd>mention</span><span><kbd>/</kbd>commands</span><span><kbd class="mod-k">Ctrl K</kbd>search</span><span>Drop or paste files</span></div>
     </footer>
   </main>
 
@@ -606,6 +683,17 @@ mark { background: color-mix(in srgb, var(--mention) 28%, transparent); color: i
   </form>
 </div>
 <div id="menu" class="menu" role="menu" hidden></div>
+<div id="viewer" class="viewer" role="dialog" aria-modal="true" aria-label="Image" hidden>
+  <div class="v-bar">
+    <div class="v-title"><b id="vName"></b><small id="vMeta"></small></div>
+    <a id="vOpen" class="icon-btn" target="_blank" rel="noopener" title="Open the original" aria-label="Open the original" data-icon="external"></a>
+    <a id="vSave" class="icon-btn" title="Download" aria-label="Download" data-icon="download"></a>
+    <button id="vClose" class="icon-btn" type="button" title="Close" aria-label="Close" data-icon="x"></button>
+  </div>
+  <button id="vPrev" class="v-nav prev" type="button" aria-label="Previous image" data-icon="chevL"></button>
+  <img id="vImg" alt="">
+  <button id="vNext" class="v-nav next" type="button" aria-label="Next image" data-icon="chevR"></button>
+</div>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
 <script nonce="{{NONCE}}">
@@ -652,6 +740,13 @@ const ICONS = {
   corner: '<path d="M15 10l5 5-5 5"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/>',
   door: '<path d="M13 4h3a2 2 0 0 1 2 2v14M2 20h3M13 20h9M10 12v.01M13 4.56v16.16a.5.5 0 0 1-.6.49L5 19.5V5.56a2 2 0 0 1 1.5-1.94l4-1a2 2 0 0 1 2.5 1.94z"/>',
   wifi: '<path d="M2 8.8a15 15 0 0 1 20 0M5 12.86a10 10 0 0 1 14 0M8.5 16.43a5 5 0 0 1 7 0M12 20h.01"/>',
+  clip: '<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
+  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/>',
+  upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5M12 3v12"/>',
+  external: '<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  chevL: '<path d="m15 18-6-6 6-6"/>',
+  chevR: '<path d="m9 18 6-6-6-6"/>',
+  retry: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
 };
 function icon(name, cls) {
   const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -745,6 +840,31 @@ function plural(n, one, many) { return n + " " + (n === 1 ? one : many || one + 
 function clientOf(id) { return S.clients.find((c) => c.id === id); }
 function findMsg(ch, id) { return (S.msgs[ch] || []).find((m) => m.id === id); }
 function firstLine(text, n) { return (String(text || "").split("\n").find((l) => l.trim()) || "").trim().slice(0, n || 140); }
+// A message in one line: its text, or what it attached.
+function preview(m, n) {
+  const line = firstLine(m.body, n);
+  const files = m.attachments || [];
+  if (line || !files.length) return line;
+  return "📎 " + (files.length === 1 ? files[0].name : files.length + " files");
+}
+function fmtSize(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + (n === 1 ? " byte" : " bytes");
+  let v = n;
+  for (const unit of ["KB", "MB", "GB"]) {
+    v /= 1024;
+    if (v < 1024 || unit === "GB") return (v >= 10 ? Math.round(v) : v.toFixed(1)) + " " + unit;
+  }
+  return n + " bytes";
+}
+function extOf(name) { const m = /\.([A-Za-z0-9]{1,8})$/.exec(name || ""); return m ? m[1].toLowerCase() : ""; }
+function extTile(name) {
+  const ext = extOf(name);
+  const t = el("span", "ext-tile", (ext || "file").slice(0, 4).toUpperCase());
+  t.style.setProperty("--h", hue(ext || "file"));
+  t.setAttribute("aria-hidden", "true");
+  return t;
+}
 
 let toastTimer = null;
 function toast(text, opts) {
@@ -1328,7 +1448,7 @@ function refNode(m) {
   const r = el("button", "ref");
   r.type = "button";
   const text = el("span");
-  if (orig) text.append(el("b", null, orig.from), " " + firstLine(orig.body, 120));
+  if (orig) text.append(el("b", null, orig.from), " " + preview(orig, 120));
   else text.append("Replying to message " + m.reply_to);
   r.append(icon("reply"), text);
   r.title = "Go to message " + m.reply_to;
@@ -1340,8 +1460,8 @@ function actsNode(m) {
   const bar = el("div", "acts");
   const rep = iconBtn("reply", "Reply", "sm");
   rep.addEventListener("click", () => setReply(m));
-  const cp = iconBtn("copy", "Copy text", "sm");
-  cp.addEventListener("click", () => copyWithToast(m.body || "", "Copied the message"));
+  const cp = iconBtn("copy", m.body ? "Copy text" : "Copy file paths", "sm");
+  cp.addEventListener("click", () => (m.body ? copyWithToast(m.body, "Copied the message") : copyPaths(m)));
   const more = iconBtn("dots", "More", "sm");
   more.addEventListener("click", (e) => { e.stopPropagation(); openMenu(msgMenu(m), more); });
   bar.append(rep, cp, more);
@@ -1351,9 +1471,14 @@ function actsNode(m) {
 function msgMenu(m) {
   const items = [
     { icon: "reply", label: "Reply", run: () => setReply(m) },
-    { icon: "copy", label: "Copy text", run: () => copyWithToast(m.body || "", "Copied the message") },
     { icon: "hash", label: "Copy reference", run: () => copyWithToast("#" + m.channel + " " + m.id, "Copied #" + m.channel + " " + m.id) },
   ];
+  if (m.body) items.splice(1, 0, { icon: "copy", label: "Copy text", run: () => copyWithToast(m.body, "Copied the message") });
+  const files = m.attachments || [];
+  if (files.length) {
+    items.push({ icon: "clip", label: files.length === 1 ? "Copy file path" : "Copy file paths", run: () => copyPaths(m) });
+    if (files.length === 1) items.push({ icon: "download", label: "Download " + files[0].name, run: () => saveFile(files[0]) });
+  }
   if (!m.mine) items.push({ icon: "at", label: "Mention " + m.from, run: () => insertMention(m.from) });
   if (m.reply_to) items.push({ icon: "corner", label: "Go to message " + m.reply_to, run: () => jumpTo(m.channel, m.reply_to) });
   return items;
@@ -1403,9 +1528,12 @@ function rowNode(m, first) {
   const content = el("div", "content");
   if (first) content.append(headNode(m));
   if (m.reply_to) content.append(refNode(m));
-  const md = el("div", "md");
-  md.append(renderMarkdown(m.body || ""));
-  content.append(md);
+  if (m.body) {
+    const md = el("div", "md");
+    md.append(renderMarkdown(m.body));
+    content.append(md);
+  }
+  if (m.attachments && m.attachments.length) content.append(attachmentsNode(m));
   row.append(gutter, content, actsNode(m));
   return row;
 }
@@ -1549,6 +1677,7 @@ function flashTo(id) {
 
 function applyState(st) {
   S.me = st.me;
+  if (st.limits) S.limits = st.limits;
   S.clients = (st.clients || []).map((c) => Object.assign({}, c, { channels: c.channels || [] }));
   S.channels = st.channels.map((c) => c.name);
   S.info = {};
@@ -1705,6 +1834,7 @@ function switchTo(ch) {
   S.divider[ch] = info && info.unread ? info.read : null;
   $("input").value = prefs.get("draft." + ch) || "";
   autosize();
+  renderTray();
   if (NARROW.matches) setSide(false);
   renderAll();
   renderLog();
@@ -1842,7 +1972,7 @@ function notify(m) {
   if (!canNotify || !S.notify || !m.for_me || Notification.permission !== "granted") return;
   if (visible() && m.channel === S.cur) return;
   try {
-    const n = new Notification(m.from + " in #" + m.channel, { body: firstLine(m.body, 200), tag: "crosstalk-" + m.channel + "-" + m.id, icon: faviconURL("") });
+    const n = new Notification(m.from + " in #" + m.channel, { body: preview(m, 200), tag: "crosstalk-" + m.channel + "-" + m.id, icon: faviconURL("") });
     n.onclick = () => { window.focus(); switchTo(m.channel); n.close(); };
   } catch (e) { /* some browsers only notify from a service worker */ }
 }
@@ -1855,7 +1985,9 @@ function autosize() {
   t.style.height = Math.min(t.scrollHeight, window.innerHeight * 0.4) + "px";
   updateSend();
 }
-function updateSend() { $("sendBtn").disabled = sending || !S.cur || !$("input").value.trim(); }
+function updateSend() {
+  $("sendBtn").disabled = sending || !S.cur || (!$("input").value.trim() && !pendingFor(S.cur).length);
+}
 function saveDraft() { if (S.cur) prefs.set("draft." + S.cur, $("input").value); }
 function clearInput() {
   $("input").value = "";
@@ -1883,7 +2015,7 @@ function insertMention(id) {
 function setReply(m) {
   S.reply = m;
   const t = $("replyText");
-  t.replaceChildren("Replying to ", el("b", null, m.from), " " + firstLine(m.body, 100));
+  t.replaceChildren("Replying to ", el("b", null, m.from), " " + preview(m, 100));
   const bar = $("replyBar");
   if (!bar.querySelector(".ic")) bar.prepend(icon("reply"));
   bar.hidden = false;
@@ -1895,18 +2027,28 @@ let sending = false;
 async function send() {
   const t = $("input");
   const body = t.value.replace(/\s+$/, "");
-  if (!body.trim() || !S.cur || sending) return;
+  const ch = S.cur;
+  const files = ch ? pendingFor(ch).slice() : [];
+  if ((!body.trim() && !files.length) || !ch || sending) return;
   // "/topic x" is a command; "/home/me/x is broken" is a message that starts with a path.
   if (/^\/[a-z]+(?:\s|$)/i.test(body)) { await command(body); return; }
   const text = body.startsWith("//") ? body.slice(1) : body;
   sending = true;
   updateSend();
-  const payload = { channel: S.cur, body: text };
+  const payload = { channel: ch, body: text };
   if (S.reply) payload.reply_to = S.reply.id;
   try {
+    if (files.some((f) => !f.token && !f.error)) {
+      $("sendBtn").classList.add("busy");
+      await Promise.all(files.map((f) => f.done));
+    }
+    const failed = files.filter((f) => f.error);
+    if (failed.length) throw new Error(failed.length === 1 ? failed[0].name + " didn't upload" : failed.length + " files didn't upload");
+    if (files.length) payload.files = files.map((f) => f.token);
     const r = await api("/api/send", payload);
     clearInput();
     clearReply();
+    clearPending(ch, files);
     onMsg(r.message);
     scrollBottom();
     warnAbsent(r.message);
@@ -1914,10 +2056,234 @@ async function send() {
     toast("Not sent: " + e.message, "bad");
   } finally {
     sending = false;
+    $("sendBtn").classList.remove("busy");
     updateSend();
     if (!coarse) t.focus();
   }
 }
+
+// ---- attachments -----------------------------------------------------------
+
+const UP = { byCh: {}, seq: 0 };
+function pendingFor(ch) { return UP.byCh[ch] || (UP.byCh[ch] = []); }
+function limits() { return Object.assign({ file: 25 * 1024 * 1024, files: 10 }, S.limits || {}); }
+
+// Clipboard screenshots arrive as "image.png"; give them a name worth keeping.
+function pastedName(file) {
+  if (file.name && file.name !== "image.png") return file;
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  const ext = (file.type.split("/")[1] || "png").replace("jpeg", "jpg");
+  const name = "pasted-" + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + "-" + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + "." + ext;
+  try { return new File([file], name, { type: file.type }); } catch (e) { return file; }
+}
+
+function addFiles(list) {
+  const ch = S.cur;
+  if (!ch) { toast("Open a channel first"); return; }
+  const items = pendingFor(ch);
+  const lim = limits();
+  for (const file of list) {
+    if (items.length >= lim.files) { toast("A message takes up to " + lim.files + " files", "bad"); break; }
+    if (file.size > lim.file) { toast(file.name + " is " + fmtSize(file.size) + " and the limit is " + fmtSize(lim.file), "bad"); continue; }
+    const it = { key: ++UP.seq, file, name: file.name || "file", size: file.size, token: null, error: null, progress: 0, xhr: null, url: null, node: null };
+    if (/^image\/(png|jpeg|gif|webp)$/.test(file.type)) it.url = URL.createObjectURL(file);
+    items.push(it);
+    upload(it);
+  }
+  renderTray();
+  updateSend();
+  if (!coarse) $("input").focus();
+}
+
+function upload(it) {
+  it.error = null;
+  it.progress = 0;
+  it.done = new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    const finish = () => { it.xhr = null; paintUpload(it); updateSend(); resolve(); };
+    it.xhr = xhr;
+    xhr.open("POST", "/api/upload?name=" + encodeURIComponent(it.name));
+    xhr.setRequestHeader("Content-Type", it.file.type || "application/octet-stream");
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) { it.progress = e.loaded / e.total; paintUpload(it); } };
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText); } catch (e) { data = {}; }
+      if (xhr.status === 401) lockOut();
+      if (xhr.status === 200 && data.upload) { it.token = data.upload; it.progress = 1; } else it.error = data.error || "HTTP " + xhr.status;
+      finish();
+    };
+    xhr.onerror = () => { it.error = "couldn't reach crosstalk web"; finish(); };
+    xhr.onabort = () => { it.error = "cancelled"; finish(); };
+    xhr.send(it.file);
+  });
+  paintUpload(it);
+}
+
+function removeUpload(ch, it) {
+  const items = pendingFor(ch);
+  const i = items.indexOf(it);
+  if (i !== -1) items.splice(i, 1);
+  if (it.xhr) it.xhr.abort();
+  if (it.token) api("/api/discard", { uploads: [it.token] }).catch(() => { /* it expires on its own */ });
+  if (it.url) URL.revokeObjectURL(it.url);
+  renderTray();
+  updateSend();
+}
+function clearPending(ch, sent) {
+  const items = pendingFor(ch);
+  for (const it of sent) {
+    const i = items.indexOf(it);
+    if (i !== -1) items.splice(i, 1);
+    if (it.url) URL.revokeObjectURL(it.url);
+  }
+  if (ch === S.cur) renderTray();
+}
+
+function renderTray() {
+  const tray = $("tray");
+  const items = S.cur ? pendingFor(S.cur) : [];
+  tray.replaceChildren();
+  tray.hidden = !items.length;
+  const ch = S.cur;
+  for (const it of items) {
+    const chip = el("div", "upl");
+    if (it.url) {
+      const img = el("img", "thumb");
+      img.src = it.url;
+      img.alt = "";
+      chip.append(img);
+    } else chip.append(extTile(it.name));
+    const lines = el("div", "lines");
+    lines.append(el("b", null, it.name), el("small"));
+    chip.append(lines);
+    const retry = iconBtn("retry", "Try again", "sm");
+    retry.addEventListener("click", () => { upload(it); updateSend(); });
+    const rm = iconBtn("x", "Remove " + it.name, "sm");
+    rm.addEventListener("click", () => removeUpload(ch, it));
+    chip.append(retry, rm, el("span", "bar"));
+    it.node = chip;
+    tray.append(chip);
+    paintUpload(it);
+  }
+}
+function paintUpload(it) {
+  const chip = it.node;
+  if (!chip || !chip.isConnected) return;
+  chip.classList.toggle("err", !!it.error);
+  chip.classList.toggle("ready", !!it.token);
+  chip.querySelector("small").textContent = it.error ? "Didn't upload: " + it.error
+    : it.token ? fmtSize(it.size) : "Uploading… " + Math.round(it.progress * 100) + "%";
+  chip.querySelector(".bar").style.width = Math.round((it.token ? 1 : it.progress) * 100) + "%";
+  chip.querySelector('[title="Try again"]').hidden = !it.error;
+}
+
+function fileURL(a, download) {
+  return a.url + "?name=" + encodeURIComponent(a.name) + (download ? "&download=1" : "");
+}
+function saveFile(a) {
+  const link = el("a");
+  link.href = fileURL(a, true);
+  link.download = a.name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+function copyPaths(m) {
+  const paths = (m.attachments || []).map((a) => a.path).filter(Boolean);
+  copyWithToast(paths.join("\n"), paths.length === 1 ? "Copied the file's path" : "Copied " + paths.length + " paths");
+}
+
+// Images load after the row is placed; keep the log at the bottom if it was there.
+let pinned = true;
+function keepPinned() { if (pinned) scrollBottom(); }
+
+function attachmentsNode(m) {
+  const wrap = el("div", "atts");
+  const images = m.attachments.filter((a) => a.kind === "image");
+  if (images.length) {
+    const box = el("div", images.length === 1 ? "att-one" : "att-grid" + (images.length === 2 || images.length === 4 ? " two" : ""));
+    images.forEach((a, i) => box.append(imageNode(a, images, i)));
+    wrap.append(box);
+  }
+  for (const a of m.attachments) if (a.kind !== "image") wrap.append(fileCard(a));
+  return wrap;
+}
+function imageNode(a, group, i) {
+  const b = el("button", "att-img");
+  b.type = "button";
+  b.title = a.name + " · " + fmtSize(a.size);
+  const img = el("img");
+  img.alt = a.name;
+  img.decoding = "async";
+  if (group.length === 1 && a.width && a.height) {
+    // Reserve the space up front so the log doesn't jump when it loads.
+    const w = Math.min(a.width, 420);
+    const h = (w * a.height) / a.width;
+    img.style.width = Math.max(40, Math.round(h > 340 ? (w * 340) / h : w)) + "px";
+    img.style.aspectRatio = "auto " + a.width + " / " + a.height;
+  }
+  img.addEventListener("load", keepPinned);
+  img.addEventListener("error", () => { b.classList.add("broken"); b.replaceChildren("Couldn't load " + a.name); });
+  img.src = a.url;
+  b.append(img);
+  b.addEventListener("click", () => { if (!b.classList.contains("broken")) openViewer(group, i); });
+  return b;
+}
+function fileCard(a) {
+  const card = el("div", "att-file");
+  const lines = el("div", "lines");
+  const name = el("a", "fname", a.name);
+  if (a.kind === "text") {
+    name.href = fileURL(a, false);
+    name.target = "_blank";
+    name.rel = "noopener";
+    name.title = "Open " + a.name;
+  } else {
+    name.href = fileURL(a, true);
+    name.download = a.name;
+    name.title = "Download " + a.name;
+  }
+  lines.append(name, el("div", "sub", fmtSize(a.size) + " · " + (a.kind === "text" ? "text" : a.type || "file")));
+  const dl = el("a", "icon-btn sm");
+  dl.href = fileURL(a, true);
+  dl.download = a.name;
+  dl.title = "Download";
+  dl.setAttribute("aria-label", "Download " + a.name);
+  dl.append(icon("download"));
+  card.append(extTile(a.name), lines, dl);
+  return card;
+}
+
+const V = { group: [], i: 0 };
+function openViewer(group, i) {
+  V.group = group;
+  V.i = i;
+  closeMenu();
+  $("viewer").hidden = false;
+  showViewer();
+  $("vClose").focus();
+}
+function showViewer() {
+  const a = V.group[V.i];
+  const img = $("vImg");
+  img.src = a.url;
+  img.alt = a.name;
+  $("vName").textContent = a.name;
+  $("vMeta").textContent = [a.width && a.height ? a.width + " × " + a.height : "", fmtSize(a.size),
+    V.group.length > 1 ? V.i + 1 + " of " + V.group.length : ""].filter(Boolean).join(" · ");
+  $("vOpen").href = fileURL(a, false);
+  $("vSave").href = fileURL(a, true);
+  $("vSave").download = a.name;
+  $("vPrev").hidden = $("vNext").hidden = V.group.length < 2;
+}
+function stepViewer(d) {
+  if (V.group.length < 2) return;
+  V.i = (V.i + d + V.group.length) % V.group.length;
+  showViewer();
+}
+function closeViewer() { $("viewer").hidden = true; $("vImg").removeAttribute("src"); }
+function viewerOpen() { return !$("viewer").hidden; }
 
 // An @mention only reaches agents in the channel: offer to add the ones that aren't.
 function warnAbsent(m) {
@@ -1950,6 +2316,7 @@ const COMMANDS = [
   { name: "leave", args: "", desc: "Leave this channel" },
   { name: "resume", args: "", desc: "Let agents wake each other again" },
   { name: "search", args: "text", desc: "Search messages" },
+  { name: "attach", args: "", desc: "Attach files to your next message" },
 ];
 
 async function command(text) {
@@ -1978,6 +2345,9 @@ async function command(text) {
     } else if (name === "resume") {
       clearInput();
       await resume(S.cur);
+    } else if (name === "attach" || name === "file" || name === "upload") {
+      clearInput();
+      $("fileInput").click();
     } else if (name === "search" || name === "find") {
       clearInput();
       openPalette(arg);
@@ -2381,7 +2751,13 @@ function renderPalette() {
       meta.append(el("b", null, r.from), " in #" + r.channel + " · " + relTime(r.ts));
       const snip = el("div", "snip");
       highlight(snip, plainSnippet(r.snippet || ""), q);
-      lines.append(meta, snip);
+      lines.append(meta);
+      if (r.snippet) lines.append(snip);
+      if (r.attachments && r.attachments.length) {
+        const f = el("div", "files");
+        highlight(f, "📎 " + r.attachments.map((a) => a.name).join(", "), q);
+        lines.append(f);
+      }
       b.append(avatar(clientOf(r.from) || { id: r.from, name: r.name, role: r.role }, 30), lines);
       add(b, () => jumpTo(r.channel, r.id));
     }
@@ -2407,6 +2783,43 @@ function wire() {
   input.addEventListener("input", () => { autosize(); suggest(); saveDraft(); });
   input.addEventListener("click", suggest);
   input.addEventListener("blur", () => setTimeout(hideSuggest, 150));
+  input.addEventListener("paste", (e) => {
+    const files = [...((e.clipboardData && e.clipboardData.files) || [])];
+    if (!files.length) return;
+    if (!e.clipboardData.getData("text/plain")) e.preventDefault();
+    addFiles(files.map(pastedName));
+  });
+  $("attachBtn").addEventListener("click", () => $("fileInput").click());
+  $("fileInput").addEventListener("change", (e) => {
+    const files = [...e.target.files];
+    e.target.value = "";
+    if (files.length) addFiles(files);
+  });
+  // Dropping files anywhere on the conversation attaches them.
+  const main = document.querySelector(".main");
+  const dragging = (e) => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+  let depth = 0;
+  const showDrop = (on) => {
+    $("dropzone").hidden = !on;
+    if (on) $("dropText").textContent = S.cur ? "Drop files to attach to #" + S.cur : "Open a channel first";
+  };
+  main.addEventListener("dragenter", (e) => { if (!dragging(e)) return; e.preventDefault(); depth++; showDrop(true); });
+  main.addEventListener("dragover", (e) => { if (!dragging(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = S.cur ? "copy" : "none"; });
+  main.addEventListener("dragleave", () => { depth = Math.max(0, depth - 1); if (!depth) showDrop(false); });
+  main.addEventListener("drop", (e) => {
+    if (!dragging(e)) return;
+    e.preventDefault();
+    depth = 0;
+    showDrop(false);
+    if (e.dataTransfer.files.length) addFiles([...e.dataTransfer.files]);
+  });
+  // A file dropped outside the conversation shouldn't make the browser open it instead.
+  window.addEventListener("dragover", (e) => { if (dragging(e)) e.preventDefault(); });
+  window.addEventListener("drop", (e) => { if (dragging(e)) e.preventDefault(); });
+  $("vClose").addEventListener("click", closeViewer);
+  $("vPrev").addEventListener("click", () => stepViewer(-1));
+  $("vNext").addEventListener("click", () => stepViewer(1));
+  $("viewer").addEventListener("click", (e) => { if (e.target === $("viewer")) closeViewer(); });
   input.addEventListener("keydown", (e) => {
     if (!$("suggest").hidden && opts.length) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); moveSel(e.key === "ArrowDown" ? 1 : -1); return; }
@@ -2419,7 +2832,8 @@ function wire() {
   $("replyCancel").addEventListener("click", clearReply);
   $("jump").addEventListener("click", () => { scrollBottom(); scheduleRead(); renderJump(); });
   $("log").addEventListener("scroll", () => {
-    if (atBottom() && (S.newBelow || S.unread[S.cur])) scheduleRead();
+    pinned = atBottom();
+    if (pinned && (S.newBelow || S.unread[S.cur])) scheduleRead();
     if ($("log").scrollTop < 240 && S.cur && S.loaded[S.cur] && S.more[S.cur] && !S.earlier) loadEarlier();
     renderJump();
   }, { passive: true });
@@ -2465,6 +2879,12 @@ function wire() {
   document.addEventListener("keydown", (e) => {
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === "k") { e.preventDefault(); if (P.open) closePalette(); else openPalette(); return; }
+    if (viewerOpen()) {
+      if (e.key === "Escape") closeViewer();
+      else if (e.key === "ArrowLeft") stepViewer(-1);
+      else if (e.key === "ArrowRight") stepViewer(1);
+      return;
+    }
     if (e.key === "Escape") {
       if (S.closeDialog) S.closeDialog();
       else if (!$("menu").hidden) closeMenu();

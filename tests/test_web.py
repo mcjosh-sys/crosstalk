@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
-from helpers import ROOT, TempHome, clean_env
+from helpers import ROOT, TempHome, clean_env, png_bytes
 
 from crosstalk.store import Store
 from crosstalk.web import WebAuth
@@ -365,6 +365,81 @@ class WebTests(TempHome):
         self.assertFalse(clients["old-bbbb"]["online"])
         self.assertAlmostEqual(clients["old-bbbb"]["last_seen"], now - 3600, delta=5)
         self.assertTrue(clients[w.ident]["me"])
+
+    def upload(self, w, name, data, headers=None):
+        h = {"Content-Type": "application/octet-stream", **(headers or {})}
+        conn = http.client.HTTPConnection(w.host, w.port, timeout=10)
+        conn.request("POST", "/api/upload?" + urlencode({"name": name}), body=data,
+                     headers={"Host": f"{w.host}:{w.port}", "Cookie": f"{w.cookie_name}={w.session}", **h})
+        r = conn.getresponse()
+        out = json.loads(r.read() or b"{}")
+        conn.close()
+        return r.status, out
+
+    def test_attachments(self):
+        w = self.start("proj")
+        status, up = self.upload(w, "shot.png", png_bytes(30, 20))
+        self.assertEqual(status, 200, up)
+        self.assertEqual((up["name"], up["type"], up["kind"], up["width"], up["height"]),
+                         ("shot.png", "image/png", "image", 30, 20))
+        status, log = self.upload(w, "../../build.log", b"line one\n")
+        self.assertEqual(log["name"], "build.log")
+        status, other = self.upload(w, "tool.exe", b"MZ\x00")
+        # The text is optional when files come along.
+        status, sent = w.json("POST", "/api/send", {"channel": "proj", "files": [up["upload"], log["upload"],
+                                                                                 other["upload"]]})
+        self.assertEqual(status, 200, sent)
+        files = sent["message"]["attachments"]
+        self.assertEqual([(a["name"], a["kind"]) for a in files],
+                         [("shot.png", "image"), ("build.log", "text"), ("tool.exe", "file")])
+        self.assertEqual(Path(files[0]["path"]).read_bytes(), png_bytes(30, 20))
+        self.assertEqual(list(Path(self.home, "uploads").iterdir()), [])
+        # An upload goes with one message only.
+        status, err = w.json("POST", "/api/send", {"channel": "proj", "body": "again", "files": [up["upload"]]})
+        self.assertEqual(status, 400)
+        self.assertIn("attach it again", err["error"])
+
+        r, data = w.request("GET", files[0]["url"])
+        self.assertEqual((r.status, data), (200, png_bytes(30, 20)))
+        self.assertEqual(r.getheader("Content-Type"), "image/png")
+        self.assertTrue(r.getheader("Content-Disposition").startswith("inline"))
+        self.assertIn("sandbox", r.getheader("Content-Security-Policy"))
+        self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
+        r, data = w.request("GET", files[1]["url"] + "?name=build.log")
+        self.assertEqual((r.getheader("Content-Type"), data), ("text/plain; charset=utf-8", b"line one\n"))
+        self.assertIn("filename*=UTF-8''build.log", r.getheader("Content-Disposition"))
+        r, _ = w.request("GET", files[2]["url"])
+        self.assertTrue(r.getheader("Content-Disposition").startswith("attachment"))
+        r, _ = w.request("GET", files[0]["url"] + "?download=1")
+        self.assertTrue(r.getheader("Content-Disposition").startswith("attachment"))
+        for bad in ("/api/files/proj/..%2Fmeta.json", "/api/files/proj/log.jsonl", "/api/files/..%2Fproj/x",
+                    "/api/files/proj/" + files[0]["file"] + "/x"):
+            self.assertEqual(w.request("GET", bad)[0].status, 404, bad)
+        self.assertEqual(w.request("GET", files[0]["url"], auth=False)[0].status, 401)
+
+        # History, search and the agents' view all carry the files.
+        msgs = w.json("GET", "/api/messages?channel=proj")[1]["messages"]
+        self.assertEqual(msgs[0]["attachments"][0]["url"], files[0]["url"])
+        hits = w.json("GET", "/api/search?q=build.lo")[1]["results"]
+        self.assertEqual([h["id"] for h in hits], [sent["message"]["id"]])
+        self.assertEqual(w.json("GET", "/api/state")[1]["limits"], {"file": 25 * 1024 * 1024, "files": 10})
+
+    def test_upload_limits_and_discarding(self):
+        w = self.start("proj")
+        r, _ = w.request("POST", "/api/upload?name=a.txt", headers={"Origin": "http://evil.example",
+                                                                     "Content-Type": "text/plain"})
+        self.assertEqual(r.status, 403)
+        status, err = self.upload(w, "big.bin", b"x", headers={"Content-Length": str(26 * 1024 * 1024)})
+        self.assertEqual(status, 413)
+        self.assertIn("limit is 25 MB", err["error"])
+        status, up = self.upload(w, "a.txt", b"hi")
+        self.assertEqual(len(list(Path(self.home, "uploads").iterdir())), 1)
+        w.json("POST", "/api/discard", {"uploads": [up["upload"]]})
+        self.assertEqual(list(Path(self.home, "uploads").iterdir()), [])
+        status, err = w.json("POST", "/api/send", {"channel": "proj", "files": [up["upload"]]})
+        self.assertEqual(status, 400)
+        status, err = w.json("POST", "/api/send", {"channel": "proj", "files": "nope"})
+        self.assertIn("list of uploads", err["error"])
 
     def test_listens_on_every_interface_by_default(self):
         w = WebServer(self.home, local=False)

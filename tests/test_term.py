@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import unittest
+from pathlib import Path
 
 from helpers import ROOT, TempHome, clean_env
 
@@ -111,6 +112,19 @@ class ChatTerminalTests(TerminalCase):
         os.write(master, b"/quit\r")
         self.assertEqual(proc.wait(10), 0)
         self.assertEqual(Store(self.home).get_client("bot-bbbb")["channels"], ["other"])
+
+    def test_attach_a_file(self):
+        Path(self.home, "my notes.txt").write_text("remember\n")
+        proc, master = self.start_chat(CROSSTALK_TITLE="0")
+        i = self.until(b"#proj> ")
+        os.write(master, f'/attach "{self.home}/my notes.txt" for later\r'.encode())
+        i = self.until(b"my notes.txt (text/plain", i)
+        os.write(master, b"/attach /no/such.png\r")
+        i = self.until(b"no file at /no/such.png", i)
+        os.write(master, b"/quit\r")
+        self.assertEqual(proc.wait(10), 0)
+        m = Store(self.home).messages("proj")[-1]
+        self.assertEqual((m["body"], m["attachments"][0]["name"]), ("for later", "my notes.txt"))
 
     def test_title_can_be_turned_off(self):
         proc, master = self.start_chat(CROSSTALK_TITLE="0")

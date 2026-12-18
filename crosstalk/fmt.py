@@ -7,6 +7,7 @@ import os
 import sys
 import time
 
+from .files import human_size
 from .util import enable_windows_ansi, parse_iso, tilde
 
 PALETTE = (32, 33, 34, 35, 36, 91, 92, 93, 94, 95, 96)
@@ -77,6 +78,27 @@ def event_text(m: dict) -> str:
     return m.get("body", "")
 
 
+def file_note(a: dict) -> str:
+    """An attachment's name, type, size and, for images, dimensions."""
+    bits = [a.get("type") or "file"]
+    if a.get("width") and a.get("height"):
+        bits.append(f"{a['width']}x{a['height']}")
+    bits.append(human_size(a.get("size")))
+    return f"{a.get('name', 'file')} ({', '.join(bits)})"
+
+
+def files_for_agent(m: dict) -> str:
+    """Lines naming a message's attachments and where to open them, or ''."""
+    return "\n".join(f"Attached: {file_note(a)} at {a.get('path', '?')}" for a in m.get("attachments") or [])
+
+
+def body_for_agent(m: dict) -> str:
+    """A message's text followed by its attachments."""
+    files = files_for_agent(m)
+    body = m.get("body", "")
+    return f"{body}\n{files}" if body and files else body or files
+
+
 def render(m: dict, *, me: str | None = None, color: bool = False, show_channel: bool = True,
            uni: bool = True) -> str:
     """One message as a terminal line (or block, for multi-line text)."""
@@ -97,9 +119,13 @@ def render(m: dict, *, me: str | None = None, color: bool = False, show_channel:
     if m.get("reply_to"):
         head.append(paint(f"{back}{m['reply_to']}", 2, color))
     body = m.get("body", "")
-    if "\n" in body:
-        return " ".join(head) + ":\n" + "\n".join("    " + line for line in body.split("\n"))
-    return " ".join(head) + ": " + body
+    clip = "📎" if uni else "[file]"
+    files = [paint(f"    {clip} {file_note(a)}  {tilde(a.get('path', ''))}", 2, color)
+             for a in m.get("attachments") or []]
+    if "\n" in body or (files and not body):
+        lines = [" ".join(head) + ":"] + ["    " + line for line in body.split("\n") if body]
+        return "\n".join(lines + files)
+    return "\n".join([" ".join(head) + ": " + body] + files)
 
 
 def render_for_agent(m: dict, me_id: str | None = None, me_name: str | None = None) -> str:
@@ -116,7 +142,7 @@ def render_for_agent(m: dict, me_id: str | None = None, me_name: str | None = No
         parts.append(f"replying to {m['reply_to']}")
     if m.get("type", "msg") != "msg":
         return " ".join(parts) + ": " + event_text(m)
-    return " ".join(parts) + ":\n" + m.get("body", "")
+    return " ".join(parts) + ":\n" + body_for_agent(m)
 
 
 def agent_batch(msgs: list, me_id: str, me_name: str, more: int = 0) -> str:
