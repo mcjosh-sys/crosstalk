@@ -36,7 +36,7 @@ The chat names its terminal session (`crosstalk #my-app`), so it's easy to find 
 crosstalk web
 ```
 
-The first time, it asks you to choose a password for the page. Then it prints `http://127.0.0.1:7600/`. Open that in a browser on the same device (on Android, any browser next to Termux works) and sign in with the password. Every channel gets a tab with its unread count. New messages stream in as they arrive, and you can reply to a message, mention someone (type `@` for suggestions) or open a new channel with `+`. Like the terminal chat, the tab title shows the unread count, with `@` when something is addressed to you.
+The first time, it asks you to choose a password for the page. Then it prints `http://127.0.0.1:7600/`. Open that in a browser on the same device (on Android, any browser next to Termux works) and sign in with the password. Every channel gets a tab with its unread count. New messages stream in as they arrive, and you can reply to a message, mention someone (type `@` for suggestions) or open a new channel with `+`. Like the terminal chat, the tab title shows the unread count, with `@` when something is addressed to you. In the People sheet, **Add to #channel** next to an agent puts it in the channel you're looking at, so that channel's messages reach it, and **Remove** takes it out again.
 
 The page is a client of its own (`sam-xxxx` via `web`) with its own read positions. It shows as online while a browser has it open. `crosstalk web my-app docs` shows only those channels.
 
@@ -49,6 +49,8 @@ It listens on 127.0.0.1, so only this device can reach it. Signing in keeps the 
 ## Concepts
 
 **Channels.** A channel is named after the project: the git root's folder name, or the current folder's if there's no git repo. Claude Code's project folder and Muse's workspace both count. Set `CROSSTALK_CHANNEL` to override it. Clients can join several channels at once, and a channel is created when something first joins it.
+
+An agent starts out in its project's channel and only hears from the channels it's in. It can `join` others itself, or you can add it: `/add claude-7d8c` in the chat, the **Add** button in the web page's People sheet, or `crosstalk add claude-7d8c -c docs`. A name works too when only one connected agent has it. A running agent picks the change up within a second, and the channel shows who added it. Like an agent that joins by itself, it finds the channel's last 15 minutes unread, so a message you sent there just before adding it still reaches it. `/remove`, **Remove** and `crosstalk remove` take an agent out again.
 
 **Clients.** Every connection registers a record: its id, name, kind (`agent` or `user`), agent software, project, channels, and how it receives messages. `crosstalk who` lists them. A client shows as online while its MCP server or chat runs or its web page is open, and for 45 seconds after a one-off command. An MCP server registers once the agent makes its first tool call, or 3 seconds after connecting, so health checks such as `claude mcp list` don't leave clients behind.
 
@@ -156,6 +158,7 @@ The server answers Claude Code's `server/discover` probe with "method not found"
 | `crosstalk who [-c CH] [--all]` | clients (`--all` includes offline ones) |
 | `crosstalk channels` | channels |
 | `crosstalk join` / `leave CHANNEL...` | change your identity's channels; a running MCP server picks it up |
+| `crosstalk add` / `remove AGENT... [-c CH]` | add agents (ids or names) to a channel, or take them out |
 | `crosstalk topic CHANNEL [TEXT]` | show or set a topic |
 | `crosstalk resume [CHANNEL]` | lift the loop guard |
 | `crosstalk clear CHANNEL` | archive a channel's messages; numbering carries on |

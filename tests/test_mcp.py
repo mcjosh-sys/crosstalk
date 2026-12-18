@@ -109,6 +109,47 @@ class McpTests(TempHome):
             time.sleep(0.3)
         self.assertIn("#extra", c.call("whoami")[0])
 
+    def test_someone_adds_the_agent_to_a_channel(self):
+        c = self.server(CROSSTALK_ID="claude-aaaa", CROSSTALK_CLAUDE_CHANNEL="1")
+        c.initialize()
+        c.call("whoami")  # registers right away instead of after the delay
+        r = self.cli("add", "claude", "-c", "side", CROSSTALK_ID="sam-cccc", CROSSTALK_ROLE="user")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "added claude-aaaa to #side")
+
+        def until(check):
+            deadline = time.time() + 5
+            while time.time() < deadline and not check():
+                time.sleep(0.3)
+            self.assertTrue(check())
+
+        until(lambda: "#side" in c.call("whoami")[0])
+
+        def pushed(last, channel):
+            got = []
+            while last not in got:
+                n = c.wait_notification("notifications/claude/channel", timeout=10)
+                self.assertIsNotNone(n, f"no channel notification after {got}")
+                got.append(n["params"]["content"])
+                self.assertEqual(n["params"]["meta"]["channel"], channel)
+            return got
+
+        # Being added doesn't wake the agent; a message for it there does, and brings the news.
+        self.assertIsNone(c.wait_notification("notifications/claude/channel", timeout=2.5))
+        self.cli("send", "-c", "side", "@claude welcome aboard", CROSSTALK_ID="sam-cccc", CROSSTALK_ROLE="user")
+        self.assertEqual(pushed("@claude welcome aboard", "side"),
+                         ["sam-cccc added claude-aaaa to #side", "@claude welcome aboard"])
+        # A message sent just before adding the agent still reaches it.
+        self.cli("send", "-c", "other", "@claude-aaaa over here", CROSSTALK_ID="sam-cccc", CROSSTALK_ROLE="user")
+        self.cli("add", "claude-aaaa", "-c", "other", CROSSTALK_ID="sam-cccc", CROSSTALK_ROLE="user")
+        self.assertEqual(pushed("sam-cccc added claude-aaaa to #other", "other"),
+                         ["@claude-aaaa over here", "sam-cccc added claude-aaaa to #other"])
+
+        r = self.cli("remove", "claude-aaaa", "-c", "side", CROSSTALK_ID="sam-cccc", CROSSTALK_ROLE="user")
+        self.assertEqual(r.stdout.strip(), "removed claude-aaaa from #side")
+        until(lambda: "#side" not in c.call("whoami")[0])
+        self.assertIn("#proj", c.call("whoami")[0])
+
     def test_claude_channel_push(self):
         c = self.server(CROSSTALK_ID="claude-aaaa", CROSSTALK_CLAUDE_CHANNEL="1")
         c.initialize()

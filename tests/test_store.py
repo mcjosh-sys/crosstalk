@@ -6,6 +6,7 @@ import unittest
 
 from helpers import TempHome
 
+from crosstalk.fmt import render_for_agent
 from crosstalk.store import Store, Tailer, extract_mentions, next_streak
 from crosstalk.util import CrosstalkError
 
@@ -103,6 +104,60 @@ class StoreTests(TempHome):
         log.write_text("".join(json.dumps(x) + "\n" for x in lines))
         s.post("ch", A, "recent")
         self.assertEqual([m["body"] for m in s.unread("new-cccc", ["ch"])], ["recent"])
+
+    def test_find_agent(self):
+        s = Store()
+        now = time.time()
+        s.save_client({"id": "claude-aaaa", "name": "claude", "role": "agent", "connected": True, "last_seen": now})
+        s.save_client({"id": "claude-bbbb", "name": "claude", "role": "agent", "connected": False, "last_seen": now})
+        s.save_client({"id": "alice-aaaa", "name": "alice", "role": "user", "connected": True, "last_seen": now})
+        # A name picks the connected agent; an id picks exactly.
+        self.assertEqual(s.find_agent("@Claude")["id"], "claude-aaaa")
+        self.assertEqual(s.find_agent("claude-bbbb")["id"], "claude-bbbb")
+        with self.assertRaisesRegex(CrosstalkError, "isn't an agent"):
+            s.find_agent("alice-aaaa")
+        with self.assertRaisesRegex(CrosstalkError, "no agent called nobody"):
+            s.find_agent("nobody")
+        s.save_client({"id": "claude-bbbb", "name": "claude", "role": "agent", "connected": True, "last_seen": now})
+        with self.assertRaisesRegex(CrosstalkError, "claude could be claude-aaaa, claude-bbbb; give the id"):
+            s.find_agent("claude")
+
+    def test_add_and_remove_agents(self):
+        s = Store()
+        s.save_client({"id": "bot-bbbb", "name": "bot", "role": "agent", "channels": ["proj"],
+                       "connected": True, "last_seen": time.time()})
+        s.post("dev", A, "before the agent came")
+        ev = s.add_member("dev", B["id"], A)
+        self.assertEqual((ev["type"], ev["from"], ev["body"]), ("add", A["id"], B["id"]))
+        self.assertEqual(s.get_client(B["id"])["channels"], ["proj", "dev"])
+        # As when it joins by itself, the agent finds the last few minutes unread.
+        self.assertEqual([m["id"] for m in s.unread(B["id"], ["dev"])], [1, 2])
+        self.assertEqual(render_for_agent(ev, B["id"], B["name"]).split(": ", 1)[1],
+                         "alice-aaaa added bot-bbbb to #dev")
+        self.assertIsNone(s.add_member("dev", B["id"], A))
+        self.assertEqual(s.last_id("dev"), 2)  # nothing posted for a repeat
+
+        ev = s.remove_member("dev", B["id"], A)
+        self.assertEqual(ev["type"], "remove")
+        self.assertEqual(s.get_client(B["id"])["channels"], ["proj"])
+        self.assertIsNone(s.remove_member("dev", B["id"], A))
+        with self.assertRaisesRegex(CrosstalkError, "no client"):
+            s.add_member("dev", "gone-gggg", A)
+
+    def test_adding_an_agent_back_skips_what_it_missed(self):
+        s = Store()
+        s.save_client({"id": "bot-bbbb", "name": "bot", "role": "agent", "channels": [],
+                       "connected": True, "last_seen": time.time()})
+        s.post("dev", A, "seen")
+        s.set_cursor("dev", B["id"], 1)
+        s.post("dev", A, "while it was away")
+        log = s.channel_dir("dev") / "log.jsonl"
+        lines = [json.loads(x) for x in log.read_text().splitlines()]
+        for line in lines:
+            line["ts"] = "2000-01-01T00:00:00.000Z"
+        log.write_text("".join(json.dumps(x) + "\n" for x in lines))
+        s.add_member("dev", B["id"], A)
+        self.assertEqual([m["type"] for m in s.unread(B["id"], ["dev"])], ["add"])
 
     def test_clear_keeps_numbering_and_tailer_follows(self):
         s = Store()

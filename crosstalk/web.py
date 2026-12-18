@@ -347,6 +347,18 @@ class WebApp:
         self.title_dirty.set()
         self.save()
 
+    def set_member(self, ch: str, agent: str, add: bool) -> tuple:
+        """Add an agent to a channel or take it out. Returns the agent's id and whether
+        anything changed."""
+        rec = self.store.find_agent(agent)
+        if add:
+            event = self.store.add_member(ch, rec["id"], self.ident.sender())
+        else:
+            event = self.store.remove_member(ch, rec["id"], self.ident.sender())
+        with self.lock:
+            self.version += 1  # open pages get the new member lists now
+        return rec["id"], event is not None
+
     # ---- terminal title -----------------------------------------------------
 
     def unseen(self) -> tuple:
@@ -593,6 +605,7 @@ def make_handler(app: WebApp, *, loopback: bool):
                 return self._fail(400, "bad JSON")
             route = {"/api/send": self._post_send, "/api/read": self._post_read,
                      "/api/join": self._post_join, "/api/leave": self._post_leave,
+                     "/api/add": self._post_add, "/api/remove": self._post_remove,
                      "/api/logout": self._post_logout}.get(urlsplit(self.path).path)
             if route is None:
                 return self._fail(404, "not found")
@@ -693,6 +706,14 @@ def make_handler(app: WebApp, *, loopback: bool):
         def _post_leave(self, data: dict) -> None:
             app.leave(self._channel(data.get("channel")))
             self._json(200, app.state())
+
+        def _post_add(self, data: dict) -> None:
+            agent, changed = app.set_member(self._channel(data.get("channel")), data.get("agent"), add=True)
+            self._json(200, dict(app.state(), agent=agent, changed=changed))
+
+        def _post_remove(self, data: dict) -> None:
+            agent, changed = app.set_member(self._channel(data.get("channel")), data.get("agent"), add=False)
+            self._json(200, dict(app.state(), agent=agent, changed=changed))
 
         def _post_logout(self, data: dict) -> None:
             self._json(200, {"signed_out": True}, {"Set-Cookie": self._cookie("", max_age=0)})

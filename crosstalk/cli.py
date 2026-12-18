@@ -284,6 +284,31 @@ def cmd_leave(store: Store, args) -> int:
     return 0
 
 
+def cmd_add(store: Store, args) -> int:
+    ident = _identity(store, args)
+    ch = _channel(args.channel)
+    agents = [store.find_agent(a) for a in args.agents]  # all known before any changes
+    for rec in dict((r["id"], r) for r in agents).values():
+        if store.add_member(ch, rec["id"], ident.sender()):
+            print(f"added {rec['id']} to #{ch}" + ("" if rec["online"] else "; it's offline and gets the "
+                                                   "channel if it reconnects in the same session"))
+        else:
+            print(f"{rec['id']} is in #{ch} already")
+    return 0
+
+
+def cmd_remove(store: Store, args) -> int:
+    ident = _identity(store, args)
+    ch = _channel(args.channel)
+    agents = [store.find_agent(a) for a in args.agents]
+    for rec in dict((r["id"], r) for r in agents).values():
+        if store.remove_member(ch, rec["id"], ident.sender()):
+            print(f"removed {rec['id']} from #{ch}")
+        else:
+            print(f"{rec['id']} isn't in #{ch}")
+    return 0
+
+
 def cmd_topic(store: Store, args) -> int:
     ch = _channel(args.channel)
     if not args.text:
@@ -471,6 +496,16 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("leave", parents=[who_as], help="leave channels")
     s.add_argument("channels", nargs="+")
     s.set_defaults(func=cmd_leave)
+
+    s = sub.add_parser("add", parents=[who_as], help="add agents to a channel, so its messages reach them")
+    s.add_argument("agents", nargs="+", metavar="AGENT", help="a client id (claude-7d8c) or a name")
+    s.add_argument("-c", "--channel", help="channel (default: this project's)")
+    s.set_defaults(func=cmd_add)
+
+    s = sub.add_parser("remove", parents=[who_as], help="take agents out of a channel")
+    s.add_argument("agents", nargs="+", metavar="AGENT", help="a client id (claude-7d8c) or a name")
+    s.add_argument("-c", "--channel", help="channel (default: this project's)")
+    s.set_defaults(func=cmd_remove)
 
     s = sub.add_parser("topic", parents=[who_as], help="show or set a channel topic")
     s.add_argument("channel")

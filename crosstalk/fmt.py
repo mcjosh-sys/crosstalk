@@ -70,6 +70,10 @@ def event_text(m: dict) -> str:
         return f"{m['from']} set the topic: {m.get('body', '')}"
     if kind == "resume":
         return f"{m['from']} resumed automatic wake-ups"
+    if kind == "add":
+        return f"{m['from']} added {m.get('body', '')} to #{m.get('channel', '?')}"
+    if kind == "remove":
+        return f"{m['from']} removed {m.get('body', '')} from #{m.get('channel', '?')}"
     return m.get("body", "")
 
 

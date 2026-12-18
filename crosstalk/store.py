@@ -377,6 +377,12 @@ class Store:
             return current
         if not self.channel_exists(channel):
             return 0
+        start = self.backlog_start(channel)
+        self.set_cursor(channel, client_id, start)
+        return self.get_cursor(channel, client_id) or start
+
+    def backlog_start(self, channel: str) -> int:
+        """The read position that leaves the channel's last `CROSSTALK_BACKLOG` seconds unread."""
         cutoff = time.time() - backlog_seconds()
         start = int(self.channel_meta(channel).get("base_id", 0) or 0)
         for m in self._iter_log(self.channel_dir(channel) / "log.jsonl"):
@@ -384,8 +390,7 @@ class Store:
                 start = m["id"]
             else:
                 break
-        self.set_cursor(channel, client_id, start)
-        return self.get_cursor(channel, client_id) or start
+        return start
 
     def unread(self, client_id: str, channels: Iterable[str]) -> list:
         """Messages from others after the client's read position, channel by channel."""
@@ -457,6 +462,82 @@ class Store:
                 except (OSError, CrosstalkError):
                     pass
         return removed
+
+    # ---- adding agents to channels ------------------------------------------
+
+    def find_agent(self, value: str) -> dict:
+        """The agent someone means by a client id or a name.
+
+        A name has to pick out one agent: a connected one if any is connected, otherwise
+        any agent with that name.
+        """
+        key = str(value or "").strip().lstrip("@").lower()
+        if not key:
+            raise CrosstalkError("name the agent: a client id like claude-7d8c, or a name")
+        check_name(key, "agent")
+        clients = self.clients()
+        rec = next((c for c in clients if c["id"] == key), None)
+        if rec is None:
+            named = [c for c in clients if c.get("name") == key and c.get("role") == "agent"]
+            pool = [c for c in named if c["online"]] or named
+            if len(pool) > 1:
+                raise CrosstalkError(f"{key} could be " + ", ".join(c["id"] for c in pool) + "; give the id")
+            rec = pool[0] if pool else None
+        if rec is None:
+            raise CrosstalkError(f"no agent called {key} has connected")
+        if rec.get("role") != "agent":
+            raise CrosstalkError(f"{rec['id']} isn't an agent; people join and leave channels themselves")
+        return rec
+
+    def add_member(self, channel: str, client_id: str, by: dict):
+        """Put an agent in a channel so the channel's messages reach it.
+
+        A running agent's MCP server picks the change up from its client record within a
+        second. An agent that's offline gets the channel when it reconnects in the same
+        session. As when an agent joins by itself, the channel's last few minutes start
+        unread. Returns the "add" event posted to the channel, or None if the agent was
+        in the channel already.
+        """
+        rec = self.get_client(client_id)
+        if rec is None:
+            raise CrosstalkError(f"no client {client_id}")
+        if channel in (rec.get("channels") or []):
+            return None
+        self.ensure_channel(channel, by=by["id"])
+        # Set before the record changes, so the agent's server starts reading from here.
+        self.set_cursor(channel, client_id, self.backlog_start(channel))
+        added = []
+
+        def add(rec):
+            if rec is None:
+                raise CrosstalkError(f"no client {client_id}")
+            chans = [c for c in (rec.get("channels") or []) if isinstance(c, str)]
+            if channel in chans:
+                return None
+            rec["channels"] = chans + [channel]
+            added.append(channel)
+            return rec
+
+        self.update_client(client_id, add)
+        return self.post(channel, by, client_id, type="add") if added else None
+
+    def remove_member(self, channel: str, client_id: str, by: dict):
+        """Take an agent out of a channel. Returns the "remove" event posted to the
+        channel, or None if the agent wasn't in it."""
+        removed = []
+
+        def drop(rec):
+            if rec is None:
+                raise CrosstalkError(f"no client {client_id}")
+            chans = [c for c in (rec.get("channels") or []) if isinstance(c, str)]
+            if channel not in chans:
+                return None
+            rec["channels"] = [c for c in chans if c != channel]
+            removed.append(channel)
+            return rec
+
+        self.update_client(client_id, drop)
+        return self.post(channel, by, client_id, type="remove") if removed else None
 
 
 def next_streak(streak: int, m: dict) -> int:

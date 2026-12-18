@@ -128,7 +128,11 @@ textarea:focus { border-color: var(--accent); }
 }
 .sheet h2 { font-size: 16px; margin: 0 0 4px; }
 .sheet .sub { color: var(--muted); font-size: 13px; margin: 0 0 12px; }
-.person { display: flex; gap: 10px; align-items: flex-start; width: 100%; text-align: left; border: 0; background: transparent; padding: 10px 8px; border-radius: 10px; cursor: pointer; }
+.member { display: flex; align-items: center; gap: 6px; }
+.person { display: flex; gap: 10px; align-items: flex-start; flex: 1; min-width: 0; text-align: left; border: 0; background: transparent; padding: 10px 8px; border-radius: 10px; cursor: pointer; }
+.pill.small { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; padding: 3px 10px; font-size: 13px; }
+.pill.small.add { border-color: var(--accent); color: var(--accent); }
+.pill:disabled { opacity: .5; cursor: default; }
 .person:hover { background: var(--bg); }
 .person .dot { margin-top: 6px; }
 .person .lines { min-width: 0; }
@@ -287,6 +291,8 @@ function renderBody(node, text) {
 function eventText(m) {
   if (m.type === "topic") return m.from + " set the topic: " + (m.body || "");
   if (m.type === "resume") return m.from + " resumed automatic wake-ups";
+  if (m.type === "add") return m.from + " added " + (m.body || "") + " to #" + m.channel;
+  if (m.type === "remove") return m.from + " removed " + (m.body || "") + " from #" + m.channel;
   return m.body || "";
 }
 
@@ -722,10 +728,12 @@ function pick(i) {
 function openSheet() {
   const list = $("people");
   list.replaceChildren();
-  const online = S.clients.filter((c) => c.online);
-  $("sheetSub").textContent = online.length
-    ? "Tap someone to mention them." : "Nobody else is connected right now.";
+  const others = S.clients.filter((c) => c.online && !c.me);
+  const agents = others.some((c) => c.role === "agent");
+  $("sheetSub").textContent = !others.length ? "Nobody else is connected right now."
+    : "Tap someone to mention them." + (S.cur && agents ? " Agents get #" + S.cur + "'s messages once they're in it." : "");
   for (const c of S.clients) {
+    const row = el("div", "member");
     const b = el("button", "person");
     b.type = "button";
     const dot = el("span", "dot" + (c.online ? " ok" : ""));
@@ -740,11 +748,37 @@ function openSheet() {
       el("div", "info", c.channels.map((x) => "#" + x).join(" ") + (c.project ? "  " + c.project : "")));
     b.append(dot, lines);
     if (!c.me) b.addEventListener("click", () => insertText("@" + c.id + " "));
-    list.append(b);
+    row.append(b);
+    if (c.role === "agent" && S.cur) {
+      const inCur = c.channels.includes(S.cur);
+      const a = el("button", "pill small" + (inCur ? "" : " add"), inCur ? "Remove" : "Add to #" + S.cur);
+      a.type = "button";
+      a.title = inCur ? "Take " + c.id + " out of #" + S.cur : "Add " + c.id + " to #" + S.cur;
+      a.addEventListener("click", () => setMember(c.id, !inCur, a));
+      row.append(a);
+    }
+    list.append(row);
   }
   $("scrim").hidden = false;
 }
 function closeSheet() { $("scrim").hidden = true; }
+
+async function setMember(id, add, btn) {
+  const ch = S.cur;
+  if (!ch) return;
+  if (!add && !window.confirm("Take " + id + " out of #" + ch + "? Messages there stop reaching it.")) return;
+  btn.disabled = true;
+  try {
+    const st = await api(add ? "/api/add" : "/api/remove", { channel: ch, agent: id });
+    applyState(st);
+    if (!$("scrim").hidden) openSheet();
+    toast(!st.changed ? id + (add ? " is in #" + ch + " already" : " isn't in #" + ch)
+      : add ? "Added " + id + " to #" + ch : "Took " + id + " out of #" + ch);
+  } catch (e) {
+    btn.disabled = false;
+    toast(e.message);
+  }
+}
 
 async function joinPrompt() {
   const name = (window.prompt("Channel to open (created if new):") || "").trim().replace(/^#/, "");

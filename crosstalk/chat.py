@@ -23,6 +23,8 @@ Commands:
   /c CHANNEL             switch the current channel (joins it if needed)
   /join CHANNEL...       join channels and switch to the first
   /leave CHANNEL         stop following a channel
+  /add AGENT...          add agents (ids or names) to the current channel
+  /remove AGENT...       take agents out of the current channel
   /channels              list channels
   /who [CHANNEL]         who's connected
   /history [N]           show the last N messages of the current channel
@@ -277,6 +279,20 @@ class Chat:
                 self._save()
                 self._update_title()
             self.note(f"-- left #{ch}; talking in #{self.current}")
+        elif cmd in ("add", "remove"):
+            adding = cmd == "add"
+            names = rest.replace(",", " ").split()
+            if not names:
+                raise CrosstalkError(f"usage: /{cmd} AGENT...")
+            ch = self.current
+            for rec in {r["id"]: r for r in (self.store.find_agent(n) for n in names)}.values():
+                if adding:
+                    if not self.store.add_member(ch, rec["id"], self.ident.sender()):
+                        self.note(f"-- {rec['id']} is in #{ch} already")
+                    elif not rec["online"]:
+                        self.note(f"-- {rec['id']} is offline; it gets #{ch} if that session reconnects")
+                elif not self.store.remove_member(ch, rec["id"], self.ident.sender()):
+                    self.note(f"-- {rec['id']} isn't in #{ch}")
         elif cmd in ("channels", "ls", "list"):
             for ch in self.store.channel_names():
                 meta = self.store.channel_meta(ch)

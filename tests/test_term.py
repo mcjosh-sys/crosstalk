@@ -11,6 +11,7 @@ import unittest
 
 from helpers import ROOT, TempHome, clean_env
 
+from crosstalk.store import Store
 from crosstalk.term import WEB_TITLE, chat_title, counted
 
 OSC_TITLE = re.compile(rb"\x1b\]0;[^\x07]*\x07")
@@ -94,6 +95,22 @@ class ChatTerminalTests(TerminalCase):
         os.write(master, b"/quit\r")
         self.until(b"\x1b[23;0t", i)  # and the old title comes back
         self.assertEqual(proc.wait(10), 0)
+
+    def test_add_and_remove_agents(self):
+        self.cli("join", "other", CROSSTALK_ID="bot-bbbb", CROSSTALK_NAME="bot", CROSSTALK_ROLE="agent")
+        proc, master = self.start_chat(CROSSTALK_TITLE="0")
+        i = self.until(b"#proj> ")
+        os.write(master, b"/add bot\r")
+        i = self.until(b"added bot-bbbb to #proj", i)
+        os.write(master, b"/add bot-bbbb\r")
+        i = self.until(b"bot-bbbb is in #proj already", i)
+        os.write(master, b"/add nobody\r")
+        i = self.until(b"no agent called nobody", i)
+        os.write(master, b"/remove bot\r")
+        i = self.until(b"removed bot-bbbb from #proj", i)
+        os.write(master, b"/quit\r")
+        self.assertEqual(proc.wait(10), 0)
+        self.assertEqual(Store(self.home).get_client("bot-bbbb")["channels"], ["other"])
 
     def test_title_can_be_turned_off(self):
         proc, master = self.start_chat(CROSSTALK_TITLE="0")

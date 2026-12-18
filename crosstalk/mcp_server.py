@@ -72,7 +72,7 @@ class McpServer:
         self.protocol = SUPPORTED_PROTOCOLS[0]
         self.default = None
         self.channels: list = []
-        self.record_mtime = None
+        self.record_stamp = None
         self.cancelled: set = set()
         self.active_waits = 0
         self.worthy: set = set()
@@ -239,23 +239,26 @@ class McpServer:
         for ch in self.channels:
             self.store.ensure_channel(ch, by=ident.id)
             self.store.ensure_cursor(ch, ident.id)
-        self._remember_mtime()
 
-    def _remember_mtime(self) -> None:
+    def _record_stamp(self):
         try:
-            self.record_mtime = os.stat(self.store._client_path(self.ident.id)).st_mtime_ns
+            st = os.stat(self.store._client_path(self.ident.id))
         except OSError:
-            self.record_mtime = None
+            return None
+        return st.st_ino, st.st_mtime_ns, st.st_size
 
     def _sync_channels(self) -> list:
-        """Pick up joins and leaves made through the CLI by the same agent."""
-        try:
-            mtime = os.stat(self.store._client_path(self.ident.id)).st_mtime_ns
-        except OSError:
-            mtime = None
-        if mtime != self.record_mtime:
+        """Pick up channel changes made outside this server: the same agent joining or
+        leaving through the CLI, or someone adding it to a channel or removing it.
+
+        Every write replaces the record file, so a new stamp means it changed. That
+        includes this server's own writes, which costs a read now and then but means a
+        change made in between can't go unnoticed.
+        """
+        stamp = self._record_stamp()
+        if stamp != self.record_stamp:
             rec = self.store.get_client(self.ident.id)
-            self.record_mtime = mtime
+            self.record_stamp = stamp
             if rec and isinstance(rec.get("channels"), list):
                 with self.state_lock:
                     self.channels = [c for c in rec["channels"] if isinstance(c, str)]
@@ -272,7 +275,6 @@ class McpServer:
             return rec
 
         self.store.update_client(self.ident.id, beat)
-        self._remember_mtime()
 
     def shutdown(self) -> None:
         with self.reg_lock:
@@ -566,7 +568,6 @@ class McpServer:
             self.channels = list(rec["channels"])
             if make_default:
                 self.default = ch
-        self._remember_mtime()
 
     def _online_in(self, ch: str) -> list:
         return [c for c in self.store.clients()
@@ -733,7 +734,6 @@ class McpServer:
             self.channels = list(rec["channels"])
             if self.default == ch:
                 self.default = rec.get("default_channel")
-        self._remember_mtime()
         return f"Left #{ch}." + ("" if self.channels else " You're in no channels now.")
 
     def tool_whoami(self, args, **_):

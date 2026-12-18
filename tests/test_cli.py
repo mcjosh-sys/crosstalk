@@ -51,6 +51,30 @@ class CliTests(TempHome):
         self.assertIn("--yes", r.stderr)
         self.assertIn("archived 3", self.cli("clear", "proj", "--yes").stdout)
 
+    def test_add_and_remove_agents(self):
+        self.cli("join", "proj", CROSSTALK_ID="bot-bbbb", CROSSTALK_NAME="bot", CROSSTALK_ROLE="agent")
+        self.cli("join", "proj", CROSSTALK_ID="sam-aaaa", CROSSTALK_ROLE="user")
+        sam = dict(CROSSTALK_ID="sam-aaaa", CROSSTALK_ROLE="user")
+        r = self.cli("add", "bot", "@bot-bbbb", "-c", "dev", **sam)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "added bot-bbbb to #dev\n")  # named twice, added once
+        self.assertEqual(self.cli("add", "bot", "-c", "dev", **sam).stdout, "bot-bbbb is in #dev already\n")
+        self.assertIn("-- sam-aaaa added bot-bbbb to #dev", self.cli("history", "-c", "dev", **sam).stdout)
+        r = self.cli("read", "-c", "dev", CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent")
+        self.assertIn("sam-aaaa added bot-bbbb to #dev", r.stdout)
+        # Only agents can be added, and one bad name stops the lot.
+        r = self.cli("add", "bot", "sam-aaaa", "-c", "elsewhere", **sam)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("sam-aaaa isn't an agent", r.stderr)
+        r = self.cli("add", "bot", "nobody", "-c", "elsewhere", **sam)
+        self.assertIn("no agent called nobody", r.stderr)
+        self.assertNotIn("elsewhere", self.cli("channels", **sam).stdout)
+
+        self.assertEqual(self.cli("remove", "bot", "-c", "dev", **sam).stdout, "removed bot-bbbb from #dev\n")
+        self.assertEqual(self.cli("remove", "bot", "-c", "dev", **sam).stdout, "bot-bbbb isn't in #dev\n")
+        r = self.cli("whoami", "--json", CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent")
+        self.assertEqual(json.loads(r.stdout)["channels"], ["proj"])
+
     def test_config_name(self):
         self.assertIn("name: sam", self.cli("config", "name", "Sam").stdout)
         r = self.cli("whoami", "--json", CROSSTALK_ROLE="user")

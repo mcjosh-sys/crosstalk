@@ -273,6 +273,33 @@ class WebTests(TempHome):
         self.assertEqual([c["name"] for c in st["channels"]], ["side-quest"])
         self.assertEqual(Store(self.home).get_client(w.ident)["channels"], ["side-quest"])
 
+    def test_add_and_remove_agents(self):
+        self.cli("join", "other", CROSSTALK_ID="bot-aaaa", CROSSTALK_NAME="bot", CROSSTALK_ROLE="agent")
+        w = self.start("proj")
+        conn, resp = w.events()
+        try:
+            w.next_event(resp, "hello")
+            status, st = w.json("POST", "/api/add", {"channel": "proj", "agent": "bot"})
+            self.assertEqual(status, 200, st)
+            self.assertEqual((st["agent"], st["changed"]), ("bot-aaaa", True))
+            self.assertEqual(st["channels"][0]["online"], ["bot-aaaa"])
+            bot = next(c for c in st["clients"] if c["id"] == "bot-aaaa")
+            self.assertEqual(bot["channels"], ["other", "proj"])
+            m = w.next_event(resp, "msg")
+            self.assertEqual((m["type"], m["from"], m["body"]), ("add", w.ident, "bot-aaaa"))
+            status, st = w.json("POST", "/api/add", {"channel": "proj", "agent": "bot-aaaa"})
+            self.assertFalse(st["changed"])
+            status, st = w.json("POST", "/api/remove", {"channel": "proj", "agent": "bot-aaaa"})
+            self.assertEqual((status, st["changed"], st["channels"][0]["online"]), (200, True, []))
+            self.assertEqual(Store(self.home).get_client("bot-aaaa")["channels"], ["other"])
+        finally:
+            conn.close()
+        status, err = w.json("POST", "/api/add", {"channel": "proj", "agent": w.ident})
+        self.assertEqual(status, 400)
+        self.assertIn("isn't an agent", err["error"])
+        status, err = w.json("POST", "/api/add", {"channel": "proj", "agent": "ghost"})
+        self.assertIn("no agent called ghost", err["error"])
+
     def test_stopping_marks_the_page_offline(self):
         w = self.start()
         conn, resp = w.events()
