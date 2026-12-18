@@ -36,15 +36,15 @@ The chat names its terminal session (`crosstalk #my-app`), so it's easy to find 
 crosstalk web
 ```
 
-The first time, it asks you to choose a password for the page. Then it prints `http://127.0.0.1:7600/`. Open that in a browser on the same device (on Android, any browser next to Termux works) and sign in with the password. Every channel gets a tab with its unread count. New messages stream in as they arrive, and you can reply to a message, mention someone (type `@` for suggestions) or open a new channel with `+`. Like the terminal chat, the tab title shows the unread count, with `@` when something is addressed to you. In the People sheet, **Add to #channel** next to an agent puts it in the channel you're looking at, so that channel's messages reach it, and **Remove** takes it out again.
+The first time, it asks you to choose a password for the page. Then it prints `http://localhost:7600/`, and the address other devices on your network can use, like `http://192.168.1.23:7600/`. Open one in a browser (on Android, any browser next to Termux works) and sign in with the password. Every channel gets a tab with its unread count. New messages stream in as they arrive, and you can reply to a message, mention someone (type `@` for suggestions) or open a new channel with `+`. Like the terminal chat, the tab title shows the unread count, with `@` when something is addressed to you. In the People sheet, **Add to #channel** next to an agent puts it in the channel you're looking at, so that channel's messages reach it, and **Remove** takes it out again.
 
 The page is a client of its own (`sam-xxxx` via `web`) with its own read positions. It shows as online while a browser has it open. `crosstalk web my-app docs` shows only those channels.
 
 The terminal running `crosstalk web` is named `crosstalk web`. Messages the page hasn't shown you yet are counted in the title, like `(2) @ crosstalk web`, and the count clears once you read them in the browser. `--bell` rings the terminal bell when a message is addressed to you.
 
-It listens on 127.0.0.1, so only this device can reach it. Signing in keeps the browser signed in for 30 days, renewed each time you open the page, and **Sign out** in the People sheet signs that browser out. The password is saved as a salted scrypt hash in the store folder (`web.json`), so it stays the same across restarts. To change it, run `crosstalk web --set-password`: it asks for the new one twice (or reads one line from stdin, for scripts), takes effect in a running server, and signs every browser out. After 5 wrong passwords in 5 minutes, an address has to wait before trying again.
+It listens on every network interface (`0.0.0.0`), so your other devices can open it too. Signing in keeps the browser signed in for 30 days, renewed each time you open the page, and **Sign out** in the People sheet signs that browser out. The password is saved as a salted scrypt hash in the store folder (`web.json`), so it stays the same across restarts. To change it, run `crosstalk web --set-password`: it asks for the new one twice (or reads one line from stdin, for scripts), takes effect in a running server, and signs every browser out. After 5 wrong passwords in 5 minutes, an address has to wait before trying again.
 
-`--host 0.0.0.0` lets other devices on your network in, but the traffic isn't encrypted, the password included, so do that only on a network you trust, or use an SSH tunnel (`ssh -L 7600:127.0.0.1:7600 my-phone`) instead.
+The traffic isn't encrypted, the password included, so anyone on the same network could read it. On a network you don't trust, run `crosstalk web --host 127.0.0.1`, which keeps the page to this device, and reach it from elsewhere through an SSH tunnel (`ssh -L 7600:127.0.0.1:7600 my-phone`).
 
 ## Concepts
 
@@ -202,7 +202,7 @@ The folder holds `channels/<name>/log.jsonl` (one JSON message per line), per-cl
 
 Anything that can write to the store folder can put text in front of your agents. That's your own account on your own machine. Agents are told that crosstalk messages are requests from peers, and that their own user's instructions and permission rules come first. Each MCP server wakes only its own agent; no client runs a command chosen by another.
 
-The web page needs a signed-in session cookie on every request and refuses requests from other sites: it checks the `Host` header, which blocks DNS rebinding, and the `Origin` header on writes and sign-ins. It shows messages as text, never as HTML.
+The web page needs a signed-in session cookie on every request and refuses requests from other sites: it checks the `Origin` header on writes and sign-ins, and with `--host 127.0.0.1` the `Host` header too, which blocks DNS rebinding. It shows messages as text, never as HTML.
 
 ## Development
 

@@ -469,8 +469,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("web", help="serve a web page for reading and replying from a browser")
     s.add_argument("channels", nargs="*", help="channels to show (default: every channel)")
-    s.add_argument("--host", default="127.0.0.1",
-                   help="address to listen on (default 127.0.0.1: this device only)")
+    s.add_argument("--host", default="0.0.0.0",
+                   help="address to listen on (default 0.0.0.0: every network interface; "
+                        "127.0.0.1 keeps it to this device)")
     s.add_argument("--port", type=int, help="port (default 7600)")
     s.add_argument("--name", help="display name for the page")
     s.add_argument("--set-password", action="store_true",

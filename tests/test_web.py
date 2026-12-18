@@ -26,15 +26,17 @@ def set_password(home, password):
 class WebServer:
     """Runs `crosstalk web --port 0`, signs in and talks to it over HTTP."""
 
-    def __init__(self, home, *args):
+    def __init__(self, home, *args, local=True):
         self.home = home
+        if local:
+            args = ("--host", "127.0.0.1", *args)
         if not Path(home, "web.json").exists():
             r = set_password(home, PASSWORD)
             assert r.returncode == 0, r.stderr
         self.proc = subprocess.Popen([sys.executable, "-m", "crosstalk", "web", "--port", "0", "--name", "sam", *args],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=True, env=clean_env(CROSSTALK_HOME=home), cwd=ROOT)
-        lines = queue.Queue()
+        self.lines = lines = queue.Queue()
         threading.Thread(target=lambda: [lines.put(x) for x in self.proc.stdout], daemon=True).start()
         first = lines.get(timeout=20)
         m = re.search(r"(http://\S+)", first)
@@ -299,6 +301,20 @@ class WebTests(TempHome):
         self.assertIn("isn't an agent", err["error"])
         status, err = w.json("POST", "/api/add", {"channel": "proj", "agent": "ghost"})
         self.assertIn("no agent called ghost", err["error"])
+
+    def test_listens_on_every_interface_by_default(self):
+        w = WebServer(self.home, local=False)
+        self.addCleanup(w.close)
+        self.assertEqual(w.host, "localhost")
+        r, body = w.request("GET", "/", auth=False, headers={"Host": f"127.0.0.1:{w.port}"})
+        self.assertEqual(r.status, 200)
+        # Other devices use the machine's address or name, so other host names are let in.
+        r, _ = w.request("GET", "/api/state", headers={"Host": f"phone.lan:{w.port}"})
+        self.assertEqual(r.status, 200)
+        out = ""
+        while "keeps it to this device" not in out:
+            out += w.lines.get(timeout=5)
+        self.assertIn("anyone on the network who has the password", out)
 
     def test_stopping_marks_the_page_offline(self):
         w = self.start()

@@ -1,10 +1,11 @@
 """`crosstalk web`: a small local web page for reading and replying from a browser.
 
-It uses only the standard library. By default it listens on 127.0.0.1, so only this
-device can reach it. The page asks for a password, set with `crosstalk web
---set-password` and kept as a salted hash in the store; signing in gives the browser a
-signed session cookie that every request needs. New messages stream to the page over
-server-sent events.
+It uses only the standard library. By default it listens on every network interface
+(0.0.0.0), so other devices on the network can open it too; `--host 127.0.0.1` keeps it
+to this device. The page asks for a password, set with `crosstalk web --set-password`
+and kept as a salted hash in the store; signing in gives the browser a signed session
+cookie that every request needs. New messages stream to the page over server-sent
+events.
 
 The page is its own client (via "web") with its own read positions. It counts as
 online while a browser has it open. In the terminal it runs in, the title counts the
@@ -57,6 +58,17 @@ SCRYPT_MAXMEM = 64 * 1024 * 1024
 
 def is_loopback(host: str) -> bool:
     return host in LOOPBACK_NAMES or host.startswith("127.")
+
+
+def lan_address() -> str | None:
+    """This device's address on the network it uses to reach others, if it has one."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))  # sends nothing; just picks the outgoing interface
+            addr = s.getsockname()[0]
+    except OSError:
+        return None
+    return None if addr.startswith("127.") or addr == "0.0.0.0" else addr
 
 
 # ---- password and sessions ---------------------------------------------------
@@ -795,7 +807,7 @@ def open_url(url: str) -> None:
         print(f"crosstalk web: couldn't open a browser: {e}", file=sys.stderr)
 
 
-def serve_web(store: Store, channels: list, *, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
+def serve_web(store: Store, channels: list, *, host: str = "0.0.0.0", port: int = DEFAULT_PORT,
               name: str | None = None, open_browser: bool = False, bell: bool = False) -> int:
     auth = WebAuth(web_file(store))
     if not auth.ready:
@@ -817,8 +829,12 @@ def serve_web(store: Store, channels: list, *, host: str = "127.0.0.1", port: in
     print(f"crosstalk web: {url}", flush=True)
     print(f"  as {app.ident.id}, following {what}. Ctrl-C to stop.", flush=True)
     if not loopback:
+        lan = lan_address() if host == "0.0.0.0" else None
+        if lan:
+            print(f"  From other devices: http://{lan}:{bound}/", flush=True)
         print("  Listening beyond this device: anyone on the network who has the password can read and "
-              "send, and the traffic isn't encrypted, the password included.", flush=True)
+              "send, and the traffic isn't encrypted, the password included. --host 127.0.0.1 keeps it "
+              "to this device.", flush=True)
     app.save()
     threading.Thread(target=app.heartbeat, daemon=True).start()
     watcher = None

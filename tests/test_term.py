@@ -126,7 +126,7 @@ class ChatTerminalTests(TerminalCase):
 class WebTerminalTests(TerminalCase):
     def test_title_counts_what_the_page_has_not_shown(self):
         self.cli("join", "proj", CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent")  # an empty channel
-        proc, master = self.spawn("web", "--port", "0", "--name", "sam", "--bell")
+        proc, master = self.spawn("web", "--host", "127.0.0.1", "--port", "0", "--name", "sam", "--bell")
         # The first time, it asks for a password.
         i = self.until(b"New password: ")
         os.write(master, b"short\r")
