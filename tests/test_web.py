@@ -302,6 +302,70 @@ class WebTests(TempHome):
         status, err = w.json("POST", "/api/add", {"channel": "proj", "agent": "ghost"})
         self.assertIn("no agent called ghost", err["error"])
 
+    def test_search(self):
+        store = Store(self.home)
+        bot = {"id": "bot-aaaa", "name": "bot", "role": "agent"}
+        store.post("proj", bot, "the deploy failed on the health check")
+        store.post("proj", bot, "unrelated")
+        store.post("proj", bot, "x" * 300 + " needle " + "y" * 300)
+        store.post("other", bot, "Deploy again")
+        w = self.start()
+        w.json("POST", "/api/topic", {"channel": "proj", "topic": "deploy day"})
+        status, data = w.json("GET", "/api/search?q=DEPLOY")
+        self.assertEqual(status, 200)
+        # Newest first, topics left out, and the text comes as a snippet.
+        self.assertEqual([(r["channel"], r["id"]) for r in data["results"]], [("other", 1), ("proj", 1)])
+        self.assertNotIn("body", data["results"][0])
+        self.assertEqual(data["results"][1]["snippet"], "the deploy failed on the health check")
+        hit = w.json("GET", "/api/search?q=needle")[1]["results"][0]
+        self.assertTrue(hit["snippet"].startswith("…") and hit["snippet"].endswith("…"), hit["snippet"])
+        self.assertIn("needle", hit["snippet"])
+        self.assertLess(len(hit["snippet"]), 300)
+        self.assertEqual(len(w.json("GET", "/api/search?q=deploy&channel=proj")[1]["results"]), 1)
+        self.assertEqual(len(w.json("GET", "/api/search?q=bot-aa")[1]["results"]), 4)
+        self.assertEqual(w.json("GET", "/api/search?q=d")[1]["results"], [])
+
+    def test_topic(self):
+        w = self.start("proj")
+        status, st = w.json("POST", "/api/topic", {"channel": "proj", "topic": "  ship \n it  "})
+        self.assertEqual(status, 200, st)
+        self.assertEqual(st["channels"][0]["topic"], "ship it")
+        last = Store(self.home).history("proj", 1)[0]
+        self.assertEqual((last["type"], last["body"], last["from"]), ("topic", "ship it", w.ident))
+        status, err = w.json("POST", "/api/topic", {"channel": "proj", "topic": "x" * 301})
+        self.assertEqual(status, 400)
+        self.assertIn("under 300", err["error"])
+        status, st = w.json("POST", "/api/topic", {"channel": "proj", "topic": ""})
+        self.assertEqual(st["channels"][0]["topic"], "")
+
+    def test_paused_channel_and_resume(self):
+        store = Store(self.home)
+        for i in range(31):
+            store.post("proj", {"id": "bot-aaaa", "name": "bot", "role": "agent"}, f"round {i}")
+        w = self.start("proj")
+        self.assertTrue(w.json("GET", "/api/state")[1]["channels"][0]["paused"])
+        status, st = w.json("POST", "/api/resume", {"channel": "proj"})
+        self.assertEqual(status, 200, st)
+        self.assertFalse(st["channels"][0]["paused"])
+        last = store.history("proj", 1)[0]
+        self.assertEqual((last["type"], last["from"]), ("resume", w.ident))
+
+    def test_people_include_recently_seen_agents(self):
+        store = Store(self.home)
+        store.ensure_channel("proj")
+        now = time.time()
+        for cid, chans, ago in [("old-bbbb", ["proj"], 3600), ("gone-cccc", ["elsewhere"], 3600),
+                                ("ancient-dddd", ["proj"], 10 * 86400)]:
+            store.save_client({"id": cid, "name": cid[:-5], "role": "agent", "agent": "claude", "via": "mcp",
+                               "channels": chans, "wake": "none", "last_seen": now - ago, "connected": False})
+        w = self.start("proj")
+        clients = {c["id"]: c for c in w.json("GET", "/api/state")[1]["clients"]}
+        # Offline agents seen lately in a channel the page follows are listed, with when.
+        self.assertEqual(set(clients), {w.ident, "old-bbbb"})
+        self.assertFalse(clients["old-bbbb"]["online"])
+        self.assertAlmostEqual(clients["old-bbbb"]["last_seen"], now - 3600, delta=5)
+        self.assertTrue(clients[w.ident]["me"])
+
     def test_listens_on_every_interface_by_default(self):
         w = WebServer(self.home, local=False)
         self.addCleanup(w.close)

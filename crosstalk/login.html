@@ -4,19 +4,23 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#141518" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f5f2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#121317" media="(prefers-color-scheme: dark)">
 <title>crosstalk</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232f6fdf'/%3E%3Cpath d='M8 11h12M8 16h16M8 21h9' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%235b54e8'/%3E%3Cpath d='M8 11h12M8 16h16M8 21h9' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
 <style>
 :root {
-  --bg: #f6f5f1; --panel: #ffffff; --text: #1c1e22; --muted: #6a6e75; --line: #e3e1db;
-  --accent: #2f6fdf; --accent-text: #ffffff; --bad: #d23b3b; --code: #efeee9;
+  --bg: #f6f5f2; --panel: #ffffff; --text: #1b1c20; --muted: #5f626b; --faint: #9b9ea6; --line: #e4e1da; --line-strong: #d3cfc6;
+  --accent: #5b54e8; --accent-strong: #4a42d6; --accent-soft: rgba(91, 84, 232, .11); --accent-text: #ffffff;
+  --bad: #e0464c; --bad-soft: rgba(224, 70, 76, .1); --code: #f2f0eb;
+  --shadow: 0 18px 50px rgba(16, 16, 32, .1), 0 3px 10px rgba(16, 16, 32, .05);
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #141518; --panel: #1c1e22; --text: #e7e7e4; --muted: #a0a4ab; --line: #2b2e34;
-    --accent: #6b9cff; --accent-text: #0d1220; --bad: #ff6b6b; --code: #26292f;
+    --bg: #121317; --panel: #1a1b20; --text: #e8e8e6; --muted: #a2a4ab; --faint: #6c6f77; --line: #25272d; --line-strong: #33353c;
+    --accent: #8e88ff; --accent-strong: #a6a1ff; --accent-soft: rgba(142, 136, 255, .15); --accent-text: #0f0e24;
+    --bad: #ff6b70; --bad-soft: rgba(255, 107, 112, .12); --code: #0d0e11;
+    --shadow: 0 18px 50px rgba(0, 0, 0, .5), 0 3px 10px rgba(0, 0, 0, .3);
   }
 }
 * { box-sizing: border-box; }
@@ -24,34 +28,39 @@ html, body { margin: 0; }
 body {
   min-height: 100vh; min-height: 100dvh; display: flex; align-items: center; justify-content: center;
   padding: 16px; background: var(--bg); color: var(--text);
-  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; -webkit-text-size-adjust: 100%;
+  background-image: radial-gradient(60rem 30rem at 50% -10%, var(--accent-soft), transparent 70%);
+  font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: 100%;
 }
 form {
-  width: 100%; max-width: 360px; background: var(--panel); border: 1px solid var(--line);
-  border-radius: 16px; padding: 24px;
+  width: 100%; max-width: 380px; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 20px; padding: 28px; box-shadow: var(--shadow);
 }
-h1 { display: flex; align-items: center; gap: 8px; font-size: 17px; font-weight: 650; letter-spacing: -.01em; margin: 0 0 6px; }
-h1 svg { flex: none; }
-.sub { margin: 0 0 18px; color: var(--muted); font-size: 13.5px; }
-code { font: 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--code); border-radius: 5px; padding: 1px 4px; }
-label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+.logo { display: block; width: 44px; height: 44px; margin-bottom: 18px; border-radius: 12px; box-shadow: 0 4px 14px rgba(91, 84, 232, .35); }
+h1 { font-size: 21px; font-weight: 750; letter-spacing: -.02em; line-height: 1.25; margin: 0 0 6px; }
+.sub { margin: 0 0 22px; color: var(--muted); font-size: 14px; }
+code { font: 12.5px ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace; background: var(--code); border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px; }
+label { display: block; font-size: 13px; font-weight: 650; margin-bottom: 7px; }
 input {
-  width: 100%; font: inherit; font-size: 16px; color: var(--text); background: var(--bg);
-  border: 1px solid var(--line); border-radius: 12px; padding: 9px 12px; outline: none;
+  width: 100%; height: 44px; font: inherit; font-size: 16px; color: var(--text); background: var(--bg);
+  border: 1px solid var(--line-strong); border-radius: 12px; padding: 0 13px; outline: none; transition: border-color .15s, box-shadow .15s;
 }
-input:focus { border-color: var(--accent); }
-.err { color: var(--bad); font-size: 13.5px; margin: 10px 0 0; }
+input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.err { color: var(--bad); background: var(--bad-soft); border-radius: 10px; font-size: 13.5px; margin: 12px 0 0; padding: 8px 12px; }
 button {
-  margin-top: 16px; width: 100%; font: inherit; font-weight: 600; border: 0; border-radius: 12px;
-  padding: 10px; background: var(--accent); color: var(--accent-text); cursor: pointer;
+  margin-top: 18px; width: 100%; height: 44px; font: inherit; font-weight: 650; border: 0; border-radius: 12px;
+  background: var(--accent); color: var(--accent-text); cursor: pointer; transition: background .15s;
 }
+button:hover { background: var(--accent-strong); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+input:focus-visible { outline: none; }
 </style>
 </head>
 <body>
 <form method="post" action="/login">
-  <h1><svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#2f6fdf"/><path d="M8 11h12M8 16h16M8 21h9" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg>crosstalk</h1>
-  <p class="sub">Sign in with the password set by <code>crosstalk web --set-password</code>.</p>
+  <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#5b54e8"/><path d="M8 11h12M8 16h16M8 21h9" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg>
+  <h1>Sign in to crosstalk</h1>
+  <p class="sub">Use the password chosen with <code>crosstalk web --set-password</code>.</p>
   <input type="text" name="username" value="crosstalk" autocomplete="username" hidden>
   <label for="password">Password</label>
   <input id="password" type="password" name="password" autocomplete="current-password" required autofocus>

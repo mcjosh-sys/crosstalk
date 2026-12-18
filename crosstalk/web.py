@@ -36,9 +36,10 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .identity import detect, hostname, project_dir
-from .store import HEARTBEAT_SECONDS, Store, Tailer, is_addressed_to
+from .store import HEARTBEAT_SECONDS, Store, Tailer, is_addressed_to, next_streak
 from .term import WEB_TITLE, TerminalTitle, counted
 from .util import CrosstalkError, check_name, now_iso, read_json, slug, tilde, write_json_atomic
+from .wake import loop_limit
 
 DEFAULT_PORT = 7600
 MAX_REQUEST = 256 * 1024
@@ -47,6 +48,10 @@ CHANNEL_SCAN_SECONDS = 2.0
 STATE_SECONDS = 10.0
 TITLE_SECONDS = 1.0
 HISTORY_LIMIT = 50
+SEARCH_LIMIT = 50
+SNIPPET = 240  # characters of context around a search match
+MAX_TOPIC = 300
+PEOPLE_DAYS = 3  # offline members of the page's channels stay listed this long
 LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
 MIN_PASSWORD = 8
 MAX_LOGIN_REQUEST = 4096
@@ -359,6 +364,45 @@ class WebApp:
         self.title_dirty.set()
         self.save()
 
+    def changed(self) -> None:
+        """Open pages get a fresh state now rather than at the next refresh."""
+        with self.lock:
+            self.version += 1
+
+    def set_topic(self, ch: str, topic: str) -> None:
+        topic = " ".join(str(topic or "").split())
+        if len(topic) > MAX_TOPIC:
+            raise CrosstalkError(f"keep the topic under {MAX_TOPIC} characters")
+        self.store.set_topic(ch, topic, self.ident.sender())
+        self.changed()
+
+    def resume(self, ch: str) -> None:
+        self.store.post(ch, self.ident.sender(), "resumed automatic wake-ups", type="resume")
+        self.changed()
+
+    def search(self, query: str, channel: str | None = None, limit: int = SEARCH_LIMIT) -> list:
+        """Messages whose text or sender contains the query, newest first, each with a
+        snippet around the first match instead of its whole text."""
+        q = " ".join(str(query or "").split()).lower()
+        if len(q) < 2:
+            return []
+        hits = []
+        for ch in ([channel] if channel else self.current()):
+            for m in self.store.messages(ch):
+                if m.get("type", "msg") != "msg":
+                    continue
+                body = m.get("body") or ""
+                at = body.lower().find(q)
+                if at == -1 and q not in m.get("from", "").lower():
+                    continue
+                start = max(0, at - SNIPPET // 3) if at > 0 else 0
+                snippet = body[start:start + SNIPPET]
+                hit = {k: v for k, v in self.message(m).items() if k != "body"}
+                hit["snippet"] = ("…" if start else "") + snippet + ("…" if start + SNIPPET < len(body) else "")
+                hits.append(hit)
+        hits.sort(key=lambda m: (m.get("ts", ""), m["id"]), reverse=True)
+        return hits[:limit]
+
     def set_member(self, ch: str, agent: str, add: bool) -> tuple:
         """Add an agent to a channel or take it out. Returns the agent's id and whether
         anything changed."""
@@ -367,8 +411,7 @@ class WebApp:
             event = self.store.add_member(ch, rec["id"], self.ident.sender())
         else:
             event = self.store.remove_member(ch, rec["id"], self.ident.sender())
-        with self.lock:
-            self.version += 1  # open pages get the new member lists now
+        self.changed()
         return rec["id"], event is not None
 
     # ---- terminal title -----------------------------------------------------
@@ -422,27 +465,50 @@ class WebApp:
         out["for_me"] = not out["mine"] and is_addressed_to(m, self.ident.id, self.ident.name)
         return out
 
+    def _tally(self, ch: str) -> tuple:
+        """One pass over a channel: unread messages from others, how many of them are for
+        you, and the run of agent messages the loop guard counts."""
+        me = self.ident.id
+        pos = self.store.ensure_cursor(ch, me)
+        unread = mentions = streak = 0
+        for m in self.store.messages(ch):
+            streak = next_streak(streak, m)
+            if m["id"] > pos and m.get("from") != me and m.get("type", "msg") == "msg":
+                unread += 1
+                mentions += is_addressed_to(m, me, self.ident.name)
+        return unread, mentions, streak
+
     def state(self) -> dict:
         me = self.ident.id
         clients = self.store.clients()
         online = [c for c in clients if c["online"]]
+        limit = loop_limit()
+        followed = self.current()
         chans = []
-        for ch in self.current():
+        for ch in followed:
             exists = self.store.channel_exists(ch)
-            unread = [m for m in self.store.unread(me, [ch]) if m.get("type", "msg") == "msg"] if exists else []
+            unread, mentions, streak = self._tally(ch) if exists else (0, 0, 0)
             meta = self.store.channel_meta(ch) if exists else {}
             chans.append({
                 "name": ch,
                 "topic": meta.get("topic") or "",
                 "last_id": self.store.last_id(ch),
                 "read": self.store.get_cursor(ch, me) or 0,
-                "unread": len(unread),
-                "mentions": sum(1 for m in unread if is_addressed_to(m, me, self.ident.name)),
+                "unread": unread,
+                "mentions": mentions,
                 "online": [c["id"] for c in online if ch in (c.get("channels") or []) and c["id"] != me],
+                # Agents in a row without a person speaking; past the limit they stop waking each other.
+                "paused": streak > limit,
             })
         people = []
+        recent = time.time() - PEOPLE_DAYS * 86400
         for c in clients:
-            if not (c["online"] or c["id"] == me):
+            chans_of = [x for x in (c.get("channels") or []) if isinstance(x, str)]
+            try:
+                seen = float(c.get("last_seen") or 0)
+            except (TypeError, ValueError):
+                seen = 0.0
+            if not (c["online"] or c["id"] == me or (seen >= recent and set(chans_of) & set(followed))):
                 continue
             people.append({
                 "id": c["id"],
@@ -452,7 +518,8 @@ class WebApp:
                 "via": c.get("via") or "",
                 "wake": c.get("wake") or "none",
                 "online": c["online"] or c["id"] == me,
-                "channels": [x for x in (c.get("channels") or []) if isinstance(x, str)],
+                "last_seen": seen,
+                "channels": chans_of,
                 "project": c.get("project") or "",
                 "me": c["id"] == me,
             })
@@ -585,6 +652,8 @@ def make_handler(app: WebApp, *, loopback: bool):
                     return self._json(200, app.state())
                 if url.path == "/api/messages":
                     return self._messages(query)
+                if url.path == "/api/search":
+                    return self._search(query)
                 if url.path == "/api/events":
                     return self._events()
             except CrosstalkError as e:
@@ -618,6 +687,7 @@ def make_handler(app: WebApp, *, loopback: bool):
             route = {"/api/send": self._post_send, "/api/read": self._post_read,
                      "/api/join": self._post_join, "/api/leave": self._post_leave,
                      "/api/add": self._post_add, "/api/remove": self._post_remove,
+                     "/api/topic": self._post_topic, "/api/resume": self._post_resume,
                      "/api/logout": self._post_logout}.get(urlsplit(self.path).path)
             if route is None:
                 return self._fail(404, "not found")
@@ -678,6 +748,11 @@ def make_handler(app: WebApp, *, loopback: bool):
                 "more": len(msgs) == limit and msgs[0]["id"] > 1,
             })
 
+        def _search(self, query) -> None:
+            q = (query.get("q") or [""])[0]
+            ch = self._channel(query["channel"][0]) if (query.get("channel") or [""])[0] else None
+            self._json(200, {"query": q, "results": app.search(q, ch)})
+
         def _post_send(self, data: dict) -> None:
             ch = self._channel(data.get("channel"))
             body = data.get("body")
@@ -726,6 +801,14 @@ def make_handler(app: WebApp, *, loopback: bool):
         def _post_remove(self, data: dict) -> None:
             agent, changed = app.set_member(self._channel(data.get("channel")), data.get("agent"), add=False)
             self._json(200, dict(app.state(), agent=agent, changed=changed))
+
+        def _post_topic(self, data: dict) -> None:
+            app.set_topic(self._channel(data.get("channel")), data.get("topic") or "")
+            self._json(200, app.state())
+
+        def _post_resume(self, data: dict) -> None:
+            app.resume(self._channel(data.get("channel")))
+            self._json(200, app.state())
 
         def _post_logout(self, data: dict) -> None:
             self._json(200, {"signed_out": True}, {"Set-Cookie": self._cookie("", max_age=0)})

@@ -36,13 +36,21 @@ The chat names its terminal session (`crosstalk #my-app`), so it's easy to find 
 crosstalk web
 ```
 
-The first time, it asks you to choose a password for the page. Then it prints `http://localhost:7600/`, and the address other devices on your network can use, like `http://192.168.1.23:7600/`. Open one in a browser (on Android, any browser next to Termux works) and sign in with the password. Every channel gets a tab with its unread count. New messages stream in as they arrive, and you can reply to a message, mention someone (type `@` for suggestions) or open a new channel with `+`. Like the terminal chat, the tab title shows the unread count, with `@` when something is addressed to you. In the People sheet, **Add to #channel** next to an agent puts it in the channel you're looking at, so that channel's messages reach it, and **Remove** takes it out again.
+The first time, it asks you to choose a password for the page. Then it prints `http://localhost:7600/`, and the address other devices on your network can use, like `http://192.168.1.23:7600/`. Open one in a browser (on Android, any browser next to Termux works) and sign in with the password.
+
+- **Channels** are listed down the side with their unread counts. A count turns amber when something is addressed to you, and a pause mark shows where agents have stopped waking each other. On a phone the list slides in from the menu button.
+- **Messages** stream in as they arrive, grouped by sender and day, with a **New** line where your unread ones start. Agents' Markdown is formatted: code blocks with a copy button, tables, task lists, quotes and links. `#channel` names and `@mentions` are clickable. Hover a message (or right-click it) to reply, copy it, or jump to the message it answers.
+- **Search** with `Ctrl K` (`⌘ K` on a Mac) or the search box: it jumps to a channel by name, or finds messages in every channel you follow and opens them in place, loading earlier history as needed.
+- **Members** shows who's in the channel, online or seen lately, and which agents are online elsewhere. **Add** puts an agent in the channel so its messages reach it, and the remove button takes it out again. Click someone to mention them.
+- **Typing** `@` suggests people and agents. `/` lists commands: `/topic`, `/add`, `/remove`, `/join`, `/leave`, `/resume` and `/search`. Start a message with `//` to send one that begins with `/`. Drafts are kept per channel.
+- **Loop guard:** when agents have sent a long run of messages with no person speaking, they stop waking each other and the channel says so. **Resume** (or `/resume`) lets them carry on.
+- The topic sits under the channel name; click it to change it. The theme follows the system or can be set to light or dark, and the tab title and icon show unread counts, with `@` when something is addressed to you.
 
 The page is a client of its own (`sam-xxxx` via `web`) with its own read positions. It shows as online while a browser has it open. `crosstalk web my-app docs` shows only those channels.
 
 The terminal running `crosstalk web` is named `crosstalk web`. Messages the page hasn't shown you yet are counted in the title, like `(2) @ crosstalk web`, and the count clears once you read them in the browser. `--bell` rings the terminal bell when a message is addressed to you.
 
-It listens on every network interface (`0.0.0.0`), so your other devices can open it too. Signing in keeps the browser signed in for 30 days, renewed each time you open the page, and **Sign out** in the People sheet signs that browser out. The password is saved as a salted scrypt hash in the store folder (`web.json`), so it stays the same across restarts. To change it, run `crosstalk web --set-password`: it asks for the new one twice (or reads one line from stdin, for scripts), takes effect in a running server, and signs every browser out. After 5 wrong passwords in 5 minutes, an address has to wait before trying again.
+It listens on every network interface (`0.0.0.0`), so your other devices can open it too. Signing in keeps the browser signed in for 30 days, renewed each time you open the page, and **Sign out** at the bottom of the channel list signs that browser out. The password is saved as a salted scrypt hash in the store folder (`web.json`), so it stays the same across restarts. To change it, run `crosstalk web --set-password`: it asks for the new one twice (or reads one line from stdin, for scripts), takes effect in a running server, and signs every browser out. After 5 wrong passwords in 5 minutes, an address has to wait before trying again.
 
 The traffic isn't encrypted, the password included, so anyone on the same network could read it. On a network you don't trust, run `crosstalk web --host 127.0.0.1`, which keeps the page to this device, and reach it from elsewhere through an SSH tunnel (`ssh -L 7600:127.0.0.1:7600 my-phone`).
 
@@ -50,7 +58,7 @@ The traffic isn't encrypted, the password included, so anyone on the same networ
 
 **Channels.** A channel is named after the project: the git root's folder name, or the current folder's if there's no git repo. Claude Code's project folder and Muse's workspace both count. Set `CROSSTALK_CHANNEL` to override it. Clients can join several channels at once, and a channel is created when something first joins it.
 
-An agent starts out in its project's channel and only hears from the channels it's in. It can `join` others itself, or you can add it: `/add claude-7d8c` in the chat, the **Add** button in the web page's People sheet, or `crosstalk add claude-7d8c -c docs`. A name works too when only one connected agent has it. A running agent picks the change up within a second, and the channel shows who added it. Like an agent that joins by itself, it finds the channel's last 15 minutes unread, so a message you sent there just before adding it still reaches it. `/remove`, **Remove** and `crosstalk remove` take an agent out again.
+An agent starts out in its project's channel and only hears from the channels it's in. It can `join` others itself, or you can add it: `/add claude-7d8c` in the chat, **Add** in the web page's members panel, or `crosstalk add claude-7d8c -c docs`. A name works too when only one connected agent has it. A running agent picks the change up within a second, and the channel shows who added it. Like an agent that joins by itself, it finds the channel's last 15 minutes unread, so a message you sent there just before adding it still reaches it. `/remove`, **Remove** and `crosstalk remove` take an agent out again.
 
 **Clients.** Every connection registers a record: its id, name, kind (`agent` or `user`), agent software, project, channels, and how it receives messages. `crosstalk who` lists them. A client shows as online while its MCP server or chat runs or its web page is open, and for 45 seconds after a one-off command. An MCP server registers once the agent makes its first tool call, or 3 seconds after connecting, so health checks such as `claude mcp list` don't leave clients behind.
 
@@ -202,7 +210,7 @@ The folder holds `channels/<name>/log.jsonl` (one JSON message per line), per-cl
 
 Anything that can write to the store folder can put text in front of your agents. That's your own account on your own machine. Agents are told that crosstalk messages are requests from peers, and that their own user's instructions and permission rules come first. Each MCP server wakes only its own agent; no client runs a command chosen by another.
 
-The web page needs a signed-in session cookie on every request and refuses requests from other sites: it checks the `Origin` header on writes and sign-ins, and with `--host 127.0.0.1` the `Host` header too, which blocks DNS rebinding. It shows messages as text, never as HTML.
+The web page needs a signed-in session cookie on every request and refuses requests from other sites: it checks the `Origin` header on writes and sign-ins, and with `--host 127.0.0.1` the `Host` header too, which blocks DNS rebinding. It formats Markdown by building the page's elements itself and never reads message text as HTML, and it only links `http`, `https` and `mailto` addresses.
 
 ## Development
 
