@@ -422,6 +422,38 @@ class AttachPolicyTests(unittest.TestCase):
                 (self.temp / "run.log").write_bytes(b"log\n")
                 self.assertEqual(self.read([self.temp / "run.log"]), [(b"log\n", "run.log")])
 
+    def test_opening_in_one_call_where_the_system_refuses_links(self):
+        # On macOS 11 and later, with Python 3.10 or later, a file is opened with O_NOFOLLOW_ANY, which fails with
+        # ELOOP on a link anywhere in the path, and which macOS refuses together with O_NOFOLLOW (EINVAL). Acted out
+        # here, so that way of opening is tested everywhere.
+        flag = 0x20000000
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        real_open = os.open
+
+        def macos_open(path, flags, *args, **kwargs):
+            if flags & flag:
+                if flags & nofollow:
+                    raise OSError(errno.EINVAL, "Invalid argument")
+                if any(p.is_symlink() for p in (Path(path), *Path(path).parents)):
+                    raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+                flags &= ~flag
+            return real_open(path, flags, *args, **kwargs)
+        notes = self.project / "notes.txt"
+        notes.write_bytes(b"notes\n")
+        folder = self.project / "keys"
+        folder.mkdir()
+        (folder / "id_ed25519").write_bytes(b"decoy\n")
+
+        def swap_folder():
+            folder.rename(folder.with_name("keys.bak"))
+            symlink(self.root / "outside", folder)
+        with mock.patch.multiple("crosstalk.files", _NOFOLLOW_ANY=flag, _WALK=False), \
+                mock.patch("crosstalk.files.os.open", macos_open):
+            self.assertEqual(self.read([notes]), [(b"notes\n", "notes.txt")])
+            with self.swapped_after_check(swap_folder):
+                self.assertIn("became a link while crosstalk was opening it",
+                              self.open_refused([folder / "id_ed25519"]))
+
     def test_a_link_swapped_in_and_out_again_is_refused(self):
         # Where the file is opened by name (Windows): a folder that's a link only while the file is opened, and is
         # put back before anything looks again, still doesn't get the outside file attached.

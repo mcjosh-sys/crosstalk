@@ -543,7 +543,8 @@ def _open_without_links(path: Path) -> int:
     """
     if _NOFOLLOW_ANY:
         try:
-            return os.open(path, _FILE_FLAGS | _NOFOLLOW_ANY)
+            # Without O_NOFOLLOW, which macOS refuses alongside it (EINVAL). O_NOFOLLOW_ANY covers the file itself too.
+            return os.open(path, (_FILE_FLAGS & ~getattr(os, "O_NOFOLLOW", 0)) | _NOFOLLOW_ANY)
         except OSError as e:
             if e.errno == errno.ELOOP:
                 raise _Swapped() from None
