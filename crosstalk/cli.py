@@ -208,7 +208,7 @@ def cmd_chat(store: Store, args) -> int:
 
 
 def cmd_web(store: Store, args) -> int:
-    from .web import DEFAULT_PORT, ask_password, serve_web, set_password, sign_out_all
+    from .web import DEFAULT_PORT, TLS, ask_password, serve_web, set_password, sign_out_all
 
     if args.set_password:
         password = ask_password()
@@ -231,8 +231,13 @@ def cmd_web(store: Store, args) -> int:
         return 0
     chans = [_channel(c) for c in args.channels]
     port = DEFAULT_PORT if args.port is None else args.port
+    cert = args.tls_cert or os.environ.get("CROSSTALK_TLS_CERT", "").strip() or None
+    key = args.tls_key or os.environ.get("CROSSTALK_TLS_KEY", "").strip() or None
+    if key and not cert:
+        raise CrosstalkError("a key without a certificate: give --tls-cert (or CROSSTALK_TLS_CERT) too")
+    tls = TLS(cert, key) if cert else None  # before anything else, so a mistake in them shows at once
     return serve_web(store, chans, host=args.host, port=port, name=args.name,
-                     open_browser=args.open, bell=args.bell)
+                     open_browser=args.open, bell=args.bell, tls=tls)
 
 
 def cmd_who(store: Store, args) -> int:
@@ -516,6 +521,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "127.0.0.1 keeps it to this device)")
     s.add_argument("--port", type=int, help="port (default 7600)")
     s.add_argument("--name", help="display name for the page")
+    s.add_argument("--tls-cert", metavar="FILE",
+                   help="serve the page over HTTPS with this certificate (PEM, which can hold the key too; "
+                        "default: $CROSSTALK_TLS_CERT)")
+    s.add_argument("--tls-key", metavar="FILE",
+                   help="the certificate's private key (PEM), if it's in a file of its own "
+                        "(default: $CROSSTALK_TLS_KEY)")
     once = s.add_mutually_exclusive_group()
     once.add_argument("--set-password", action="store_true",
                       help="set the page's password and exit (typed twice, or one line on stdin); "

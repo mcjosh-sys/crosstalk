@@ -22,6 +22,7 @@ import html
 import json
 import mimetypes
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -748,7 +749,7 @@ class WebApp:
         }
 
 
-def make_handler(app: WebApp, *, loopback: bool):
+def make_handler(app: WebApp, *, loopback: bool, secure: bool = False):
     class Handler(BaseHTTPRequestHandler):
         server_version = "crosstalk/" + __version__
         sys_version = ""
@@ -794,7 +795,10 @@ def make_handler(app: WebApp, *, loopback: bool):
             return f"crosstalk_{self.server.server_address[1]}"
 
         def _cookie(self, value: str, max_age: int = SESSION_SECONDS) -> str:
-            return f"{self.cookie_name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict"
+            # Over HTTPS, Secure keeps the browser from sending it over plain HTTP, to other ports on this host
+            # included, as cookies aren't kept apart by port.
+            return (f"{self.cookie_name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict"
+                    + ("; Secure" if secure else ""))
 
         def _same_origin(self) -> bool:
             site = self.headers.get("Sec-Fetch-Site")
@@ -925,7 +929,8 @@ def make_handler(app: WebApp, *, loopback: bool):
                     return self._login_page(503, UNREADABLE + ".")
                 return self._login_page()
             if expires - time.time() >= SESSION_SECONDS / 2:
-                return self._page()
+                # Over HTTPS the cookie goes out again, Secure, in case the browser got it over HTTP before.
+                return self._page({"Set-Cookie": self._cookie(token, int(expires - time.time()))} if secure else None)
             # Used regularly, a sign-in doesn't run out. The same session goes on, so no
             # older copy of the cookie can outlast signing out.
             try:
@@ -1209,9 +1214,185 @@ def make_handler(app: WebApp, *, loopback: bool):
     return Handler
 
 
+# ---- HTTPS -------------------------------------------------------------------
+
+TLS_RECHECK_SECONDS = 10  # how often the certificate's files are looked at again, for a renewed one
+HANDSHAKE_SECONDS = 10  # how long a new connection has to start its TLS handshake
+
+
+def _debug(message: str) -> None:
+    if os.environ.get("CROSSTALK_DEBUG"):
+        print(f"crosstalk web: {message}", file=sys.stderr, flush=True)
+
+
+def _no_passphrase(*_):
+    # Without this, OpenSSL would ask for a key's passphrase on the terminal and wait.
+    raise CrosstalkError("the key is protected by a passphrase; crosstalk needs it without one")
+
+
+class TLS:
+    """The certificate the page is served over HTTPS with, from PEM files: the certificate
+    (followed by any intermediate ones) and its private key, which can be in the same file.
+
+    A renewed certificate, as from certbot or `tailscale cert`, is picked up without a
+    restart: the files are looked at again every TLS_RECHECK_SECONDS, and once they load,
+    new connections get the new certificate. Until then they keep the one before.
+    """
+
+    def __init__(self, cert: str, key: str | None = None):
+        self.cert = os.path.abspath(os.path.expanduser(cert))
+        self.key = os.path.abspath(os.path.expanduser(key)) if key else None
+        self.lock = threading.Lock()
+        self._stamp = self._files()
+        self.context, self.fingerprint = self._load()
+        self._checked = time.monotonic()
+
+    def _files(self) -> tuple:
+        """What the files are now, to tell when they've changed."""
+        stamp = []
+        for path in (self.cert, self.key):
+            try:
+                st = os.stat(path) if path else None
+            except OSError:
+                st = None
+            stamp.append((st.st_ino, st.st_mtime_ns, st.st_size) if st else None)
+        return tuple(stamp)
+
+    def _load(self) -> tuple:
+        """A server context with the certificate and key, and the certificate's fingerprint."""
+        import ssl
+        try:
+            text = Path(self.cert).read_text(encoding="ascii", errors="replace")
+            key_text = Path(self.key).read_text(encoding="ascii", errors="replace") if self.key else text
+        except OSError as e:
+            raise CrosstalkError(f"can't read {tilde(e.filename or self.cert)}: {e.strerror or e}") from None
+        if "-----BEGIN CERTIFICATE-----" not in text:
+            raise CrosstalkError(f"{tilde(self.cert)} has no certificate in it (PEM, -----BEGIN CERTIFICATE-----)")
+        if "PRIVATE KEY-----" not in key_text:
+            where = tilde(self.key) if self.key else f"{tilde(self.cert)}, and no --tls-key was given"
+            raise CrosstalkError(f"there's no private key in {where}")
+        if "ENCRYPTED" in key_text:
+            raise CrosstalkError(f"the key in {tilde(self.key or self.cert)} is protected by a passphrase; "
+                                 "crosstalk needs it without one")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        try:
+            context.load_cert_chain(self.cert, self.key, password=_no_passphrase)
+        except ssl.SSLError as e:
+            if e.reason == "KEY_VALUES_MISMATCH":
+                raise CrosstalkError(f"the key in {tilde(self.key or self.cert)} isn't the certificate's") from None
+            raise CrosstalkError(f"can't use the certificate in {tilde(self.cert)}: {e.reason or e}") from None
+        except OSError as e:
+            raise CrosstalkError(f"can't read {tilde(e.filename or self.cert)}: {e.strerror or e}") from None
+        context.set_alpn_protocols(["http/1.1"])
+        return context, cert_fingerprint(text)
+
+    def current(self):
+        """The context for a new connection: with the renewed certificate, if the files have
+        changed and load."""
+        with self.lock:
+            now = time.monotonic()
+            if now - self._checked < TLS_RECHECK_SECONDS:
+                return self.context
+            self._checked = now
+            stamp = self._files()
+            if stamp != self._stamp:
+                self._stamp = stamp
+                try:
+                    self.context, self.fingerprint = self._load()
+                except CrosstalkError as e:  # half written, say: tried again when the files change again
+                    print(f"crosstalk web: kept the certificate it had: {e}", file=sys.stderr, flush=True)
+                else:
+                    print(f"crosstalk web: now using the renewed certificate, SHA-256 {self.fingerprint}",
+                          flush=True)
+            return self.context
+
+
+def cert_fingerprint(pem: str) -> str:
+    """The SHA-256 fingerprint of the first certificate in PEM text, as browsers show it."""
+    import ssl
+    start = pem.index("-----BEGIN CERTIFICATE-----")
+    end = pem.index("-----END CERTIFICATE-----", start) + len("-----END CERTIFICATE-----")
+    digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem[start:end])).hexdigest().upper()
+    return ":".join(digest[i:i + 2] for i in range(0, len(digest), 2))
+
+
+_HOST_HEADER = re.compile(r"^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$")
+_PATH = re.compile(r"^/[!-~]*$")
+
+
+def _redirect_to_https(sock, loopback: bool) -> None:
+    """Answer a plain HTTP request made to the HTTPS port, as when someone types http://,
+    by sending the browser to the same page over HTTPS. Temporary, so a browser doesn't
+    remember it if the page is served over HTTP again later."""
+    data = b""
+    while b"\r\n\r\n" not in data and len(data) < 16384:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    lines = data.split(b"\r\n\r\n", 1)[0].decode("latin-1").split("\r\n")
+    request = lines[0].split(" ")
+    path = request[1] if len(request) == 3 and _PATH.match(request[1]) else "/"
+    host = next((line.split(":", 1)[1].strip() for line in lines[1:] if line.lower().startswith("host:")), "")
+    try:
+        name = urlsplit("//" + host).hostname if _HOST_HEADER.match(host) else None
+    except ValueError:
+        name = None
+    # As for any request: with a loopback address, only loopback names (see _host_ok).
+    if name and (not loopback or is_loopback(name)):
+        url = f"https://{host}{path}"
+        head = f"HTTP/1.1 307 Temporary Redirect\r\nLocation: {url}\r\n"
+        body = f"This page is served over HTTPS: {url}\n"
+    else:
+        head = "HTTP/1.1 400 Bad Request\r\n"
+        body = "This page is served over HTTPS.\n"
+    sock.sendall((f"{head}Content-Type: text/plain; charset=utf-8\r\nContent-Length: {len(body)}\r\n"
+                  f"Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}").encode("latin-1"))
+
+
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    tls: TLS | None = None  # set to serve the page over HTTPS
+    loopback = False
+
+    def finish_request(self, request, client_address):
+        if self.tls is None:
+            return super().finish_request(request, client_address)
+        conn = self._handshake(request, client_address)
+        if conn is None:
+            return
+        try:
+            super().finish_request(conn, client_address)
+        finally:
+            self.shutdown_request(conn)
+
+    def _handshake(self, sock, client_address):
+        """The connection over TLS, or None if it doesn't make one. It runs in the connection's
+        own thread, so a client that connects and says nothing holds up only itself."""
+        sock.settimeout(HANDSHAKE_SECONDS)
+        try:
+            first = sock.recv(1, socket.MSG_PEEK)
+            if not first:
+                return None
+            if first != b"\x16":  # every TLS connection starts with a handshake record; this is plain HTTP
+                _redirect_to_https(sock, self.loopback)
+                return None
+            return self.tls.current().wrap_socket(sock, server_side=True)
+        except OSError as e:  # ssl.SSLError included, as from a browser that turned the certificate down
+            _debug(f"no TLS connection from {client_address[0]}: {e!r}")
+            return None
+
+    def handle_error(self, request, client_address):
+        # A connection that broke off, or a TLS one that went wrong, isn't worth a traceback.
+        exc = sys.exc_info()[1]
+        ssl = sys.modules.get("ssl")
+        if isinstance(exc, (ConnectionError, socket.timeout, TimeoutError)) or (
+                ssl is not None and isinstance(exc, ssl.SSLError)):
+            _debug(f"connection from {client_address[0]} ended: {exc!r}")
+            return
+        super().handle_error(request, client_address)
 
     def server_bind(self):
         # HTTPServer's own server_bind also looks up the full name of the address it listens on, which nothing
@@ -1238,7 +1419,7 @@ def open_url(url: str) -> None:
 
 
 def serve_web(store: Store, channels: list, *, host: str = "0.0.0.0", port: int = DEFAULT_PORT,
-              name: str | None = None, open_browser: bool = False, bell: bool = False) -> int:
+              name: str | None = None, open_browser: bool = False, bell: bool = False, tls: TLS | None = None) -> int:
     auth = WebAuth(web_file(store))
     if auth.unreadable:
         # Not a first run: asking for a new password would replace the file, password and sessions included.
@@ -1251,23 +1432,32 @@ def serve_web(store: Store, channels: list, *, host: str = "0.0.0.0", port: int 
     loopback = is_loopback(host)
     cls = _Server6 if ":" in host else _Server
     try:
-        httpd = cls((host, port), make_handler(app, loopback=loopback))
+        httpd = cls((host, port), make_handler(app, loopback=loopback, secure=tls is not None))
     except OSError as e:
         hint = " Is `crosstalk web` already running? Pick another with --port." if port else ""
         raise CrosstalkError(f"can't listen on {host}:{port}: {e.strerror or e}.{hint}")
+    httpd.tls, httpd.loopback = tls, loopback
     bound = httpd.server_address[1]
+    scheme = "https" if tls else "http"
     shown = "localhost" if host in ("0.0.0.0", "::") else (f"[{host}]" if ":" in host else host)
-    url = f"http://{shown}:{bound}/"
+    url = f"{scheme}://{shown}:{bound}/"
     what = "every channel" if app.follow_all else ", ".join("#" + c for c in app.channels)
     print(f"crosstalk web: {url}", flush=True)
     print(f"  as {app.ident.id}, following {what}. Ctrl-C to stop.", flush=True)
+    if tls:
+        # For a certificate a browser doesn't know, such as one made with openssl: what its warning should show.
+        print(f"  Certificate SHA-256 fingerprint: {tls.fingerprint}", flush=True)
     if not loopback:
         lan = lan_address() if host == "0.0.0.0" else None
         if lan:
-            print(f"  From other devices: http://{lan}:{bound}/", flush=True)
-        print("  Listening beyond this device: anyone on the network who has the password can read and "
-              "send, and the traffic isn't encrypted, the password included. --host 127.0.0.1 keeps it "
-              "to this device.", flush=True)
+            print(f"  From other devices: {scheme}://{lan}:{bound}/", flush=True)
+        if tls:
+            print("  Listening beyond this device: anyone on the network who has the password can read and "
+                  "send. --host 127.0.0.1 keeps it to this device.", flush=True)
+        else:
+            print("  Listening beyond this device: anyone on the network who has the password can read and "
+                  "send, and the traffic isn't encrypted, the password included. --tls-cert serves it over "
+                  "HTTPS; --host 127.0.0.1 keeps it to this device.", flush=True)
     app.save()
     threading.Thread(target=app.heartbeat, daemon=True).start()
     watcher = None
