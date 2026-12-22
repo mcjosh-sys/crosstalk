@@ -1,13 +1,18 @@
 import base64
+import contextlib
 import hashlib
 import hmac
 import http.client
+import io
 import json
+import os
 import queue
 import re
 import secrets
 import signal
 import socket
+import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -18,11 +23,11 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import urlencode, urlsplit
 
-from helpers import ROOT, TempHome, clean_env, png_bytes
+from helpers import ROOT, TempHome, clean_env, png_bytes, tls_files
 
 from crosstalk import web
 from crosstalk.store import Store
-from crosstalk.util import write_json_atomic
+from crosstalk.util import CrosstalkError, tilde, write_json_atomic
 from crosstalk.web import MAX_SESSIONS, SESSION_SECONDS, WebAuth
 
 PASSWORD = "correct horse"
@@ -44,7 +49,7 @@ def run_out(path, token):
 class WebServer:
     """Runs `crosstalk web --port 0`, signs in (unless sign_in is False) and talks to it over HTTP."""
 
-    def __init__(self, home, *args, local=True, sign_in=True):
+    def __init__(self, home, *args, local=True, sign_in=True, env=None):
         self.home = home
         if local:
             args = ("--host", "127.0.0.1", *args)
@@ -56,18 +61,20 @@ class WebServer:
         group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {}
         self.proc = subprocess.Popen([sys.executable, "-m", "crosstalk", "web", "--port", "0", "--name", "sam", *args],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                     text=True, env=clean_env(CROSSTALK_HOME=home), cwd=ROOT, **group)
+                                     text=True, env=clean_env(CROSSTALK_HOME=home, **(env or {})), cwd=ROOT,
+                                     **group)
         self.lines = lines = queue.Queue()
         threading.Thread(target=lambda: [lines.put(x) for x in self.proc.stdout], daemon=True).start()
         try:
             first = lines.get(timeout=20)
-            m = re.search(r"(http://\S+)", first)
+            m = re.search(r"(https?://\S+)", first)
             assert m, first
             self.url = m.group(1)
+            self.https = self.url.startswith("https:")
             parts = urlsplit(self.url)
             self.host, self.port = parts.hostname, parts.port
             self.ident = re.search(r"as (\S+),", lines.get(timeout=5)).group(1)
-            self.cookie_name = f"crosstalk_{self.port}"
+            self.cookie_name = f"{'__Host-' if self.https else ''}crosstalk_{self.port}"
             self.session = self.login(PASSWORD) if sign_in else None
         except Exception as e:
             # Stop it, so it isn't left running, and show what it said.
@@ -96,7 +103,7 @@ class WebServer:
             body = urlencode(form).encode()
             h["Content-Type"] = "application/x-www-form-urlencoded"
         h.update(headers or {})
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
+        conn = self.connection(timeout=10)
         conn.request(method, path, body=body, headers=h)
         r = conn.getresponse()
         data = r.read()
@@ -112,8 +119,17 @@ class WebServer:
         r, _ = self.request("GET", path, auth=False, headers={"Cookie": f"{self.cookie_name}={session}"})
         return r.status
 
+    def connection(self, timeout=10):
+        """An HTTP connection to the server, over TLS if it serves HTTPS. Its certificate is the
+        tests' own, so it isn't checked here; the HTTPS tests check it."""
+        if not self.https:
+            return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+        return http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=context)
+
     def events(self):
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=15)
+        conn = self.connection(timeout=15)
         conn.request("GET", "/api/events", headers={"Host": f"{self.host}:{self.port}",
                                                      "Cookie": f"{self.cookie_name}={self.session}"})
         r = conn.getresponse()
@@ -161,6 +177,8 @@ class WebServer:
             if self.proc.poll() is None:
                 self.proc.kill()
                 self.proc.wait()
+            if not self.proc.stderr.closed:
+                self.stderr = self.proc.stderr.read()  # what it said, for tests to look at
             self.proc.stdout.close()
             self.proc.stderr.close()
 
@@ -683,6 +701,7 @@ class WebTests(TempHome):
         while "keeps it to this device" not in out:
             out += w.lines.get(timeout=5)
         self.assertIn("anyone on the network who has the password", out)
+        self.assertIn("the traffic isn't encrypted, the password included. --tls-cert serves it over HTTPS", out)
 
     def test_starting_doesnt_look_up_host_names(self):
         # Where the machine's name doesn't resolve, as on GitHub's macOS runners, looking up the name of the
@@ -798,6 +817,19 @@ class WebAuthTests(TempHome):
         self.assertEqual(self.auth.login("192.0.2.1", "wrong password", other), (None, 0))
         self.assertGreater(self.auth.session_expiry(other), 0)
 
+    def test_only_sessions_made_over_https_count_there(self):
+        plain = self.auth.new_session()
+        secure, _ = self.auth.login("192.0.2.1", PASSWORD, secure=True)
+        self.assertGreater(self.auth.session_expiry(plain), 0)
+        self.assertEqual(self.auth.session_expiry(plain, secure=True), 0)
+        self.assertEqual(self.auth.session(plain, secure=True), (0, False))
+        self.assertGreater(self.auth.session_expiry(secure), 0)
+        self.assertGreater(self.auth.session_expiry(secure, secure=True), 0)
+        self.auth.renew(secure)  # stays one made over HTTPS
+        self.assertGreater(self.auth.session_expiry(secure, secure=True), 0)
+        self.assertIs(self.saved()["sessions"][web._token_key(secure)]["secure"], True)
+        self.assertNotIn("secure", self.saved()["sessions"][web._token_key(plain)])
+
     def test_a_web_json_that_cant_be_read_is_left_alone(self):
         tokens = [self.auth.new_session(), self.auth.new_session()]
         good = self.path.read_text()
@@ -848,6 +880,400 @@ class WebAuthTests(TempHome):
         self.assertEqual(self.saved()["sessions"], {})
         self.assertIsNotNone(self.auth.login("192.0.2.1", "a new password")[0])
 
+
+def fingerprint(der: bytes) -> str:
+    digest = hashlib.sha256(der).hexdigest().upper()
+    return ":".join(digest[i:i + 2] for i in range(0, len(digest), 2))
+
+
+class HttpsTests(TempHome):
+    def setUp(self):
+        super().setUp()
+        self.certs = self.workdir()
+        self.cert, self.key, self.der = tls_files(self.certs)
+
+    def start(self, *args, **kw):
+        w = WebServer(self.home, "--tls-cert", self.cert, "--tls-key", self.key, *args, **kw)
+        self.addCleanup(w.close)
+        return w
+
+    def refused(self, *args, **env) -> str:
+        """What `crosstalk web` says when it won't start with these TLS settings."""
+        r = self.cli("web", "--port", "0", "--host", "127.0.0.1", *args, **env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "")
+        return r.stderr
+
+    def test_the_page_over_https(self):
+        w = self.start()
+        self.assertTrue(w.url.startswith(f"https://127.0.0.1:{w.port}/"), w.url)
+        self.assertEqual(w.lines.get(timeout=5), "  The certificate is for localhost, 127.0.0.1.\n")
+        self.assertEqual(w.lines.get(timeout=5), f"  Certificate SHA-256 fingerprint: {fingerprint(self.der)}\n")
+        # It's served with the certificate it was given.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+        with socket.create_connection((w.host, w.port), timeout=10) as raw, context.wrap_socket(raw) as conn:
+            self.assertEqual(conn.getpeercert(binary_form=True), self.der)
+            self.assertIn(conn.version(), ("TLSv1.2", "TLSv1.3"))
+        # The session cookie is only ever sent over HTTPS, under a name of its own (see
+        # test_sessions_dont_carry_over_from_plain_http).
+        r, _ = w.request("POST", "/login", form={"password": PASSWORD}, auth=False)
+        self.assertEqual(r.status, 303)
+        self.assertRegex(r.getheader("Set-Cookie"), rf"^__Host-crosstalk_{w.port}=[\w-]+; Path=/; Max-Age=\d+; "
+                                                    "HttpOnly; SameSite=Strict; Secure$")
+        r, body = w.request("GET", "/")
+        self.assertEqual(r.status, 200)
+        self.assertIsNone(r.getheader("Set-Cookie"))  # nothing to renew yet
+        # Everything else works as over HTTP, the event stream and same-origin checks included.
+        conn, resp = w.events()
+        try:
+            w.next_event(resp, "hello")
+            origin = {"Origin": f"https://{w.host}:{w.port}"}
+            r, _ = w.request("POST", "/api/send", {"channel": "proj", "body": "over https"}, headers=origin)
+            self.assertEqual(r.status, 200)
+            self.assertEqual(w.next_event(resp, "msg")["body"], "over https")
+        finally:
+            conn.close()
+        r, _ = w.request("POST", "/api/send", {"channel": "proj", "body": "x"},
+                         headers={"Origin": f"https://elsewhere.example:{w.port}"})
+        self.assertEqual(r.status, 403)
+
+    def test_one_file_with_the_certificate_and_its_key(self):
+        both = Path(self.certs, "both.pem")
+        both.write_text(Path(self.cert).read_text() + Path(self.key).read_text())
+        w = WebServer(self.home, "--tls-cert", str(both))
+        self.addCleanup(w.close)
+        self.assertTrue(w.https)
+        self.assertEqual(w.json("GET", "/api/state")[0], 200)
+
+    def test_plain_http_is_sent_to_https(self):
+        w = self.start()
+        conn = http.client.HTTPConnection(w.host, w.port, timeout=10)
+        conn.request("GET", "/api/state?x=1", headers={"Host": f"127.0.0.1:{w.port}"})
+        r = conn.getresponse()
+        r.read()
+        conn.close()
+        self.assertEqual(r.status, 307)  # not 301, which a browser would remember if HTTPS is turned off again
+        self.assertEqual(r.getheader("Location"), f"https://127.0.0.1:{w.port}/api/state?x=1")
+        self.assertEqual(r.getheader("Cache-Control"), "no-store")
+        # Like any request to a loopback address, one for another host name is refused (DNS rebinding).
+        for host in ("evil.example", f"evil.example:{w.port}", "", "127.0.0.1:1\tx"):
+            with socket.create_connection((w.host, w.port), timeout=10) as s:
+                s.sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+                data = b""
+                while chunk := s.recv(4096):
+                    data += chunk
+            self.assertTrue(data.startswith(b"HTTP/1.1 400 Bad Request\r\n"), (host, data))
+            self.assertNotIn(b"Location", data)
+        # Lines may end in LF alone, as http.server takes them; a path is used only if it's all printable.
+        for request, location in ((f"GET /x HTTP/1.1\nHost: 127.0.0.1:{w.port}\n\n", "/x"),
+                                  (f"GET /x\n HTTP/1.1\r\nHost: 127.0.0.1:{w.port}\r\n\r\n", "/")):
+            with socket.create_connection((w.host, w.port), timeout=5) as s:
+                s.sendall(request.encode())
+                data = b""
+                while chunk := s.recv(4096):
+                    data += chunk
+            head = data.split(b"\r\n\r\n")[0].decode()
+            self.assertIn(f"\r\nLocation: https://127.0.0.1:{w.port}{location}\r\n", head, request)
+            self.assertNotIn("\n", head.replace("\r\n", ""))
+        self.assertEqual(w.json("GET", "/api/state")[0], 200)  # still serving
+
+    def test_a_client_that_says_nothing_holds_up_nobody(self):
+        # Each connection's handshake happens in a thread of its own.
+        w = self.start()
+        silent = [socket.create_connection((w.host, w.port), timeout=10) for _ in range(3)]
+        for s in silent:
+            self.addCleanup(s.close)
+        started = time.monotonic()
+        self.assertEqual(w.json("GET", "/api/state")[0], 200)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_failed_handshakes_are_quiet(self):
+        w = self.start()
+        # A browser that turns the certificate down, as one that doesn't know it does.
+        context = ssl.create_default_context()
+        with socket.create_connection((w.host, w.port), timeout=10) as raw:
+            with self.assertRaises(ssl.SSLError):
+                context.wrap_socket(raw, server_hostname="localhost")
+        # Something that starts like TLS and isn't.
+        with socket.create_connection((w.host, w.port), timeout=10) as raw:
+            raw.sendall(b"\x16not a handshake\r\n\r\n")
+            data = b""
+            try:
+                while chunk := raw.recv(100):
+                    data += chunk
+            except ConnectionResetError:
+                pass
+            # The server hangs up, after a TLS alert record saying why with some versions of OpenSSL.
+            self.assertTrue(data == b"" or data.startswith(b"\x15\x03"), data)
+        # One that breaks off in the middle of a request, as a browser tab that's closed can.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+        raw = socket.create_connection((w.host, w.port), timeout=10)
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))
+        conn = context.wrap_socket(raw)
+        conn.sendall(f"POST /api/send HTTP/1.1\r\nHost: {w.host}:{w.port}\r\nContent-Type: application/json\r\n"
+                     f"Cookie: {w.cookie_name}={w.session}\r\nContent-Length: 1000\r\n\r\n{{".encode())
+        time.sleep(0.5)  # the server is reading the rest by now
+        conn.close()  # with nothing left to linger for, the connection is reset
+        self.assertEqual(w.json("GET", "/api/state")[0], 200)
+        w.close()
+        self.assertNotIn("Traceback", w.stderr)
+
+    def test_settings_that_cant_be_used(self):
+        # Paths are shown with ~ for the home folder, which on Windows is where the temp folder is.
+        missing = str(Path(self.certs, "missing.pem"))
+        self.assertIn(f"can't read {tilde(missing)}: ", self.refused("--tls-cert", missing))
+        self.assertIn(f"can't read {tilde(missing)}: ", self.refused(CROSSTALK_TLS_CERT=missing))
+        self.assertEqual(self.refused("--tls-key", self.key),
+                         "crosstalk: a key without a certificate: give --tls-cert (or CROSSTALK_TLS_CERT) too\n")
+        self.assertEqual(self.refused("--tls-cert", self.cert),
+                         f"crosstalk: there's no private key in {tilde(self.cert)}, and no --tls-key was given\n")
+        other_cert, other_key, _ = tls_files(self.certs, key=1, cert_name="other.pem", key_name="other-key.pem")
+        self.assertEqual(self.refused("--tls-cert", self.cert, "--tls-key", other_key),
+                         f"crosstalk: the key in {tilde(other_key)} isn't the certificate's\n")
+        self.assertEqual(self.refused("--tls-cert", self.key, "--tls-key", self.key),
+                         f"crosstalk: {tilde(self.key)} has no certificate in it (PEM, -----BEGIN CERTIFICATE-----)\n")
+        locked = str(Path(self.certs, "locked.pem"))
+        Path(locked).write_text("-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIB\n-----END ENCRYPTED PRIVATE KEY-----\n")
+        self.assertEqual(self.refused("--tls-cert", self.cert, "--tls-key", locked),
+                         f"crosstalk: the key in {tilde(locked)} is protected by a passphrase; crosstalk needs it "
+                         "without one\n")
+        # A key of another type is never compared with the certificate; it isn't the certificate's either.
+        ed25519 = str(Path(self.certs, "ed25519.pem"))
+        der = bytes.fromhex("302e020100300506032b657004220420") + bytes(range(32))  # PKCS#8
+        Path(ed25519).write_text("-----BEGIN PRIVATE KEY-----\n" + base64.encodebytes(der).decode()
+                                 + "-----END PRIVATE KEY-----\n")
+        self.assertEqual(self.refused("--tls-cert", self.cert, "--tls-key", ed25519),
+                         f"crosstalk: the key in {tilde(ed25519)} isn't the certificate's\n")
+        # When OpenSSL can't read one, the message says which.
+        lines = Path(self.key).read_text().splitlines(keepends=True)
+        cut = str(Path(self.certs, "cut.pem"))
+        Path(cut).write_text("".join(lines[:5] + lines[-1:]))
+        self.assertIn(f"crosstalk: can't use the key in {tilde(cut)}: ",
+                      self.refused("--tls-cert", self.cert, "--tls-key", cut))
+        lines = Path(self.cert).read_text().splitlines(keepends=True)
+        Path(cut).write_text("".join(lines[:5] + lines[-1:]))
+        self.assertIn(f"crosstalk: can't use the certificate in {tilde(cut)}: ",
+                      self.refused("--tls-cert", cut, "--tls-key", self.key))
+
+    def test_settings_from_the_environment(self):
+        env = {"CROSSTALK_TLS_CERT": self.cert, "CROSSTALK_TLS_KEY": self.key}
+        w = WebServer(self.home, env=env)
+        self.addCleanup(w.close)
+        self.assertTrue(w.https)
+        self.assertEqual(w.json("GET", "/api/state")[0], 200)
+        w.close()
+        # The key from the environment goes with the certificate from there, not with one given on the command
+        # line, which can hold its own key.
+        other_cert, other_key, other_der = tls_files(self.certs, key=1, cert_name="other.pem",
+                                                     key_name="other-key.pem")
+        both = Path(self.certs, "both.pem")
+        both.write_text(Path(other_cert).read_text() + Path(other_key).read_text())
+        w = WebServer(self.home, "--tls-cert", str(both), env=env)
+        self.addCleanup(w.close)
+        self.assertEqual(w.lines.get(timeout=5), "  The certificate is for localhost, 127.0.0.1.\n")
+        self.assertEqual(w.lines.get(timeout=5), f"  Certificate SHA-256 fingerprint: {fingerprint(other_der)}\n")
+
+    def touch(self, *paths):
+        """Give files a new time of their own, so the change shows even where file times are coarse."""
+        self.touched = getattr(self, "touched", time.time_ns()) + 10 ** 9
+        for p in paths:
+            os.utime(p, ns=(self.touched, self.touched))
+
+    def test_a_renewed_certificate_is_picked_up(self):
+        tls = web.TLS(self.cert, self.key)
+        context = tls.current()
+        self.assertEqual(tls.fingerprint, fingerprint(self.der))
+        now = [time.monotonic()]
+        wait = web.TLS_RECHECK_SECONDS
+
+        def after(seconds):
+            now[0] += seconds
+            return tls.current()
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("crosstalk.web.time.monotonic", lambda: now[0]), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            self.assertIs(after(wait + 1), context)  # nothing changed
+            # Renewed with a new key: picked up at the next look, not before.
+            _, _, der = tls_files(self.certs, key=1)
+            self.touch(self.cert, self.key)
+            self.assertIs(after(1), context)
+            renewed = after(wait)
+            self.assertIsNot(renewed, context)
+            self.assertEqual(tls.fingerprint, fingerprint(der))
+            self.assertEqual(out.getvalue(), f"crosstalk web: now using the renewed certificate, SHA-256 "
+                                             f"{fingerprint(der)}\n")
+            self.assertIs(after(wait + 1), renewed)  # and loaded once
+            self.assertEqual(out.getvalue().count("now using"), 1)
+            # Half written, the new certificate with the old key: the one it has stays, and that's said once...
+            tls_files(self.certs, key=0, key_name="ignored.pem")
+            Path(self.certs, "ignored.pem").unlink()
+            self.touch(self.cert)
+            self.assertIs(after(wait + 1), renewed)
+            self.assertIs(after(wait + 1), renewed)
+            self.assertEqual(err.getvalue(), f"crosstalk web: kept the certificate it had: the key in "
+                                             f"{tilde(self.key)} isn't the certificate's\n")
+            # ...until the key is written too.
+            _, _, der = tls_files(self.certs, key=0)
+            self.touch(self.cert, self.key)
+            self.assertIsNot(after(wait + 1), renewed)
+            self.assertEqual(tls.fingerprint, fingerprint(der))
+            # Files that change while they're read are read again at the next look.
+            loaded = tls.context
+            _, _, der = tls_files(self.certs, key=1)
+            self.touch(self.cert, self.key)
+            load = tls._load
+
+            def load_while_written():
+                result = load()
+                self.touch(self.cert)
+                return result
+            with mock.patch.object(tls, "_load", side_effect=load_while_written):
+                self.assertIs(after(wait + 1), loaded)
+            self.assertIn("kept the certificate it had: the files changed while they were being read", err.getvalue())
+            self.assertIsNot(after(wait + 1), loaded)
+            self.assertEqual(tls.fingerprint, fingerprint(der))
+            # Files that don't load are tried again, also when nothing about them changes: a key that couldn't be
+            # read, say, until chmod (which changes nothing it looks at) let it.
+            loaded = tls.context
+            _, _, der = tls_files(self.certs, key=0)
+            self.touch(self.cert, self.key)
+            with mock.patch.object(tls, "_load", side_effect=CrosstalkError("can't read the key")):
+                self.assertIs(after(wait + 1), loaded)
+            with mock.patch.object(tls, "_load", side_effect=load) as tried:
+                self.assertIs(after(1), loaded)  # not before the next look
+                tried.assert_not_called()
+                self.assertIsNot(after(wait), loaded)
+            self.assertEqual(tls.fingerprint, fingerprint(der))
+
+    def serve(self, tls):
+        """A bare _Server in this process, over TLS: its address."""
+        class Hello(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        httpd = web._Server(("127.0.0.1", 0), Hello)
+        httpd.tls, httpd.loopback = tls, True
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        thread.start()
+
+        def stop():
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(10)
+        self.addCleanup(stop)
+        return httpd.server_address
+
+    def peer_cert(self, address) -> bytes:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+        with socket.create_connection(address, timeout=10) as raw, context.wrap_socket(raw) as conn:
+            return conn.getpeercert(binary_form=True)
+
+    def test_new_connections_get_the_renewed_certificate(self):
+        address = self.serve(web.TLS(self.cert, self.key))
+        self.assertEqual(self.peer_cert(address), self.der)
+        _, _, der = tls_files(self.certs, key=1)
+        self.touch(self.cert, self.key)
+        with mock.patch.object(web, "TLS_RECHECK_SECONDS", 0), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.peer_cert(address), der)
+
+    def test_a_client_that_says_nothing_is_let_go(self):
+        address = self.serve(web.TLS(self.cert, self.key))
+        with mock.patch.object(web, "HANDSHAKE_SECONDS", 0.5):
+            # One that sends nothing, and one that stops after the first byte of a handshake.
+            for start in (b"", b"\x16"):
+                with socket.create_connection(address, timeout=5) as s:
+                    s.sendall(start)
+                    started = time.monotonic()
+                    try:
+                        self.assertEqual(s.recv(100), b"")  # the server hangs up
+                    except ConnectionResetError:
+                        pass
+                    self.assertLess(time.monotonic() - started, 4, start)
+
+    def test_sessions_dont_carry_over_from_plain_http(self):
+        # A sign-in made over plain HTTP could have been read off the network on its way, so it doesn't work over
+        # HTTPS, under either cookie name; and the HTTPS cookie has a name of its own, so a browser that has it
+        # can still sign in over plain HTTP if the page goes back to that.
+        w = WebServer(self.home)
+        plain = w.session
+        w.close()
+        w = self.start()
+        for name in (w.cookie_name, f"crosstalk_{w.port}"):
+            r, _ = w.request("GET", "/api/state", auth=False, headers={"Cookie": f"{name}={plain}"})
+            self.assertEqual(r.status, 401, name)
+        self.assertEqual(w.json("GET", "/api/state")[0], 200)  # its own sign-in works
+        secure = w.session
+        # Signing in and out over HTTPS ends the plain HTTP session the browser still has, too, and clears its
+        # cookie, so it can't come back if the page goes back to plain HTTP.
+        both = {"Cookie": f"crosstalk_{w.port}={plain}; {w.cookie_name}={secure}"}
+        r, _ = w.request("POST", "/login", form={"password": PASSWORD}, auth=False, headers=both)
+        self.assertEqual(r.status, 303)
+        cookies = r.msg.get_all("Set-Cookie")
+        self.assertEqual(len(cookies), 2, cookies)
+        self.assertTrue(cookies[0].startswith(f"{w.cookie_name}="))
+        self.assertEqual(cookies[1], f"crosstalk_{w.port}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")
+        sessions = json.loads(Path(self.home, "web.json").read_text())["sessions"]
+        self.assertEqual(set(sessions), {web._token_key(cookies[0].split(";")[0].split("=", 1)[1])})
+        w.session = cookies[0].split(";")[0].split("=", 1)[1]
+        plain = web.WebAuth(Path(self.home, "web.json")).new_session()  # as if made over HTTP again
+        both = {"Cookie": f"crosstalk_{w.port}={plain}; {w.cookie_name}={w.session}"}
+        r, _ = w.request("POST", "/api/logout", {}, auth=False, headers=both)
+        self.assertEqual(r.status, 200)
+        self.assertEqual(r.msg.get_all("Set-Cookie")[1], f"crosstalk_{w.port}=; Path=/; Max-Age=0; HttpOnly; "
+                                                         "SameSite=Strict")
+        self.assertEqual(json.loads(Path(self.home, "web.json").read_text())["sessions"], {})
+        secure = web.WebAuth(Path(self.home, "web.json")).new_session(secure=True)
+        w.close()
+        w = WebServer(self.home)
+        self.addCleanup(w.close)
+        self.assertEqual(w.json("GET", "/api/state")[0], 200)
+        self.assertEqual(w.status_with(secure), 200)  # going that way, nothing was at risk
+
+    def test_the_name_the_certificate_is_for(self):
+        # A certificate for another name, as from `tailscale cert`: on every interface, the page is shown and
+        # opened by that name.
+        cert, key, _ = tls_files(self.certs, key=1, names=("my-pc.tail1234.ts.net",), ips=(), cert_name="ts.crt",
+                                 key_name="ts.key")
+        w = WebServer(self.home, "--tls-cert", cert, "--tls-key", key, local=False, sign_in=False)
+        self.addCleanup(w.close)
+        self.assertEqual(w.url, f"https://my-pc.tail1234.ts.net:{w.port}/")
+        self.assertEqual(w.lines.get(timeout=5), "  The certificate is for my-pc.tail1234.ts.net.\n")
+        tls = web.TLS(cert, key)
+        self.assertTrue(tls.covers("MY-PC.tail1234.ts.net."))
+        self.assertFalse(tls.covers("localhost"))
+        # Wildcards cover one label; addresses are compared as addresses.
+        cert, key, _ = tls_files(self.certs, names=("*.example.com",), ips=("127.0.0.1", "::1"))
+        tls = web.TLS(cert, key)
+        self.assertEqual(tls.names, ["*.example.com", "127.0.0.1", "::1"])
+        self.assertTrue(tls.covers("a.example.com"))
+        self.assertFalse(tls.covers("a.b.example.com"))
+        self.assertFalse(tls.covers("example.com"))
+        self.assertTrue(tls.covers("[::1]"))
+        self.assertTrue(tls.covers("[0:0:0:0:0:0:0:1]"))  # the same address, written out
+        self.assertEqual(web.cert_names(b"\x30\x03\x02\x01"), [])  # cut short
+        # An address only by an address: browsers don't take one written as a name.
+        cert, key, _ = tls_files(self.certs, names=("192.168.1.23", "crosstalk.test"), ips=("10.0.0.1",))
+        tls = web.TLS(cert, key)
+        self.assertEqual(tls.names, ["crosstalk.test", "10.0.0.1"])
+        self.assertFalse(tls.covers("192.168.1.23"))
+        self.assertTrue(tls.covers("10.0.0.1"))
+        # Which name the page is shown by on every interface.
+        for names, ips, listening, shown in ((("localhost", "a.test"), (), "0.0.0.0", "localhost"),
+                                             (("*.example.com", "a.test"), ("::1",), "0.0.0.0", "a.test"),
+                                             ((), ("::1", "127.0.0.1"), "0.0.0.0", "127.0.0.1"),
+                                             ((), ("::1", "127.0.0.1"), "::", "::1"),
+                                             ((), ("192.0.2.7",), "0.0.0.0", "localhost")):
+            cert, key, _ = tls_files(self.certs, names=names, ips=ips)
+            self.assertEqual(web.TLS(cert, key).url_host(listening), shown, (names, ips, listening))
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,7 +21,7 @@ IDENTITY_VARS = (
     "CROSSTALK_CHANNEL", "CROSSTALK_WAKE", "CROSSTALK_WAKE_CMD", "CROSSTALK_WAKE_ON", "CROSSTALK_CLAUDE_CHANNEL",
     "CROSSTALK_BACKLOG", "CROSSTALK_LOOP_LIMIT", "CROSSTALK_MUSE_BIN", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE",
     "MUSE_SESSION_ID", "AI_AGENT", "CLAUDE_PROJECT_DIR", "CROSSTALK_REGISTER_DELAY", "CROSSTALK_TITLE",
-    "CROSSTALK_MAX_FILE_MB", "CROSSTALK_ATTACH_PATHS",
+    "CROSSTALK_MAX_FILE_MB", "CROSSTALK_ATTACH_PATHS", "CROSSTALK_TLS_CERT", "CROSSTALK_TLS_KEY",
 )
 # How the refusal of a file outside the places agents can attach from ends.
 ASK_TO_ALLOW = "Ask your user to add the folder to CROSSTALK_ATTACH_PATHS if it should be allowed."
@@ -37,6 +37,125 @@ def temp_folders(temp, home=None) -> str:
     if system is None:
         return f"the temp folder ({temp})"
     return f"the temp folders ({temp}, {tilde(str(system))})"
+
+
+# ---- certificates for testing HTTPS ---------------------------------------------
+#
+# The standard library can serve HTTPS but can't make a certificate, and openssl may not be
+# installed, so the tests make their own: a self-signed RSA one, built here. The keys are made
+# for each run and protect nothing, so none is kept in the repo.
+
+def _der(tag: int, content: bytes) -> bytes:
+    n = len(content)
+    if n < 0x80:
+        return bytes([tag, n]) + content
+    size = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(size)]) + size + content
+
+
+def _der_int(n: int) -> bytes:
+    return _der(0x02, n.to_bytes(n.bit_length() // 8 + 1, "big"))  # a leading 0 keeps it positive
+
+
+def _der_oid(dotted: str) -> bytes:
+    first, second, *rest = (int(x) for x in dotted.split("."))
+    out = bytearray([40 * first + second])
+    for n in rest:
+        chunk = [n & 0x7F]
+        while n > 0x7F:
+            n >>= 7
+            chunk.append(0x80 | (n & 0x7F))
+        out += bytes(reversed(chunk))
+    return _der(0x06, bytes(out))
+
+
+def _der_seq(*items: bytes) -> bytes:
+    return _der(0x30, b"".join(items))
+
+
+def _der_time(t) -> bytes:
+    import datetime
+    when = datetime.datetime.fromtimestamp(t, datetime.timezone.utc)
+    return _der(0x17, when.strftime("%y%m%d%H%M%SZ").encode()) if when.year < 2050 else \
+        _der(0x18, when.strftime("%Y%m%d%H%M%SZ").encode())
+
+
+def _prime(bits: int) -> int:
+    import secrets
+    small = [p for p in range(3, 2000, 2) if all(p % q for q in range(3, int(p ** 0.5) + 1, 2))]
+    while True:
+        n = secrets.randbits(bits) | (3 << (bits - 2)) | 1  # the top two bits set, so p * q has 2 * bits
+        if any(n % p == 0 for p in small):
+            continue
+        d, r = n - 1, 0
+        while d % 2 == 0:
+            d, r = d // 2, r + 1
+        for _ in range(40):  # Miller-Rabin
+            x = pow(secrets.randbelow(n - 3) + 2, d, n)
+            if x in (1, n - 1):
+                continue
+            for _ in range(r - 1):
+                x = pow(x, 2, n)
+                if x == n - 1:
+                    break
+            else:
+                break
+        else:
+            if (n - 1) % 65537:
+                return n
+
+
+_RSA_KEYS: dict = {}
+
+
+def _rsa_key(which: int) -> tuple:
+    """An RSA-2048 key (n, e, d, p, q), the same one for each `which` during a run."""
+    if which not in _RSA_KEYS:
+        p, q = _prime(1024), _prime(1024)
+        e = 65537
+        _RSA_KEYS[which] = (p * q, e, pow(e, -1, (p - 1) * (q - 1)), p, q)
+    return _RSA_KEYS[which]
+
+
+def tls_files(folder, *, key=0, names=("localhost",), ips=("127.0.0.1",), cert_name="cert.pem",
+              key_name="key.pem", days=30) -> tuple:
+    """Write a self-signed certificate and its key as PEM files in `folder`; returns their
+    paths and the certificate in DER. Each `key` number is its own key pair."""
+    import base64
+    import hashlib
+    import ipaddress
+    import secrets
+    n, e, d, p, q = _rsa_key(key)
+    sha256_rsa = _der_seq(_der_oid("1.2.840.113549.1.1.11"), b"\x05\x00")
+    name = _der_seq(_der(0x31, _der_seq(_der_oid("2.5.4.3"), _der(0x0C, b"crosstalk test"))))
+    now = time.time()
+    alt_names = b"".join([_der(0x82, h.encode()) for h in names] +
+                         [_der(0x87, ipaddress.ip_address(a).packed) for a in ips])
+    tbs = _der_seq(
+        _der(0xA0, _der_int(2)),  # version 3
+        _der_int(secrets.randbits(63)),
+        sha256_rsa, name, _der_seq(_der_time(now - 86400), _der_time(now + days * 86400)), name,
+        _der_seq(_der_seq(_der_oid("1.2.840.113549.1.1.1"), b"\x05\x00"),
+                 _der(0x03, b"\x00" + _der_seq(_der_int(n), _der_int(e)))),
+        _der(0xA3, _der_seq(_der_seq(_der_oid("2.5.29.17"), _der(0x04, _der_seq(alt_names))))),
+    )
+    # PKCS #1 v1.5: the SHA-256 DigestInfo, padded to the key's size, then signed.
+    digest_info = _der_seq(_der_seq(_der_oid("2.16.840.1.101.3.4.2.1"), b"\x05\x00"),
+                           _der(0x04, hashlib.sha256(tbs).digest()))
+    size = (n.bit_length() + 7) // 8
+    padded = b"\x00\x01" + b"\xff" * (size - len(digest_info) - 3) + b"\x00" + digest_info
+    signature = pow(int.from_bytes(padded, "big"), d, n).to_bytes(size, "big")
+    der = _der_seq(tbs, sha256_rsa, _der(0x03, b"\x00" + signature))
+    key_der = _der_seq(*(_der_int(x) for x in (0, n, e, d, p, q, d % (p - 1), d % (q - 1), pow(q, -1, p))))
+
+    def pem(kind, data):
+        b64 = base64.b64encode(data).decode()
+        lines = "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64))
+        return f"-----BEGIN {kind}-----\n{lines}\n-----END {kind}-----\n"
+    cert_path, key_path = Path(folder, cert_name), Path(folder, key_name)
+    cert_path.write_text(pem("CERTIFICATE", der))
+    key_path.write_text(pem("RSA PRIVATE KEY", key_der))
+    return str(cert_path), str(key_path), der
 
 
 def png_bytes(width, height):
