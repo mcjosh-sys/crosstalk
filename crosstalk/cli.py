@@ -188,11 +188,26 @@ def cmd_chat(store: Store, args) -> int:
 
 
 def cmd_web(store: Store, args) -> int:
-    from .web import DEFAULT_PORT, ask_password, serve_web, set_password
+    from .web import DEFAULT_PORT, ask_password, serve_web, set_password, sign_out_all
 
     if args.set_password:
-        set_password(store, ask_password())
+        password = ask_password()
+        try:
+            set_password(store, password)
+        except OSError as e:
+            raise CrosstalkError(f"web.json couldn't be saved: {e.strerror or e}")
         print("web password set; browsers signed in with the old one have to sign in again")
+        return 0
+    if args.sign_out_all:
+        try:
+            count = sign_out_all(store)
+        except OSError as e:
+            raise CrosstalkError(f"web.json couldn't be saved, so nobody was signed out: {e.strerror or e}")
+        if count:
+            sign_ins = f"{count} sign-in{'s' if count != 1 else ''}"
+            print(f"signed out every browser ({sign_ins}); the password stays the same")
+        else:
+            print("no browser was signed in to the web page")
         return 0
     chans = [_channel(c) for c in args.channels]
     port = DEFAULT_PORT if args.port is None else args.port
@@ -481,9 +496,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "127.0.0.1 keeps it to this device)")
     s.add_argument("--port", type=int, help="port (default 7600)")
     s.add_argument("--name", help="display name for the page")
-    s.add_argument("--set-password", action="store_true",
-                   help="set the page's password and exit (typed twice, or one line on stdin); "
-                        "signs every browser out")
+    once = s.add_mutually_exclusive_group()
+    once.add_argument("--set-password", action="store_true",
+                      help="set the page's password and exit (typed twice, or one line on stdin); "
+                           "signs every browser out")
+    once.add_argument("--sign-out-all", action="store_true",
+                      help="sign every browser out and exit; the password stays the same")
     s.add_argument("--open", action="store_true", help="open the page in a browser")
     s.add_argument("--bell", action="store_true",
                    help="ring the terminal bell when a message is addressed to you (Termux vibrates)")
