@@ -25,6 +25,13 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         # The oldest Python crosstalk supports, and the newest release.
         python: ["3.9", "3.x"]
+        # There's no Python 3.9 for newer Ubuntu releases than 24.04.
+        exclude:
+          - os: ubuntu-latest
+            python: "3.9"
+        include:
+          - os: ubuntu-24.04
+            python: "3.9"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,7 +51,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # A pure Python package installs on macOS as it does on Linux, and macOS runners are the scarcest.
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

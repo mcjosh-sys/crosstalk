@@ -54,10 +54,15 @@ class IdentityTests(TempHome):
         self.assertEqual((ident.agent, ident.session), ("muse", "inner"))
 
     def test_people(self):
-        os.environ["USER"] = "u0_a123"
-        self.assertEqual(user_name({}), "user")
-        self.assertEqual(user_name({"name": "Sam"}), "sam")
-        os.environ.pop("USER")
+        # An Android app's account name (u0_a123) says nothing about the person. The account name is looked for in
+        # USER, USERNAME and LOGNAME, then the account itself, so each is set here; the environment comes back after.
+        android = {"USER": "u0_a123", "USERNAME": "u0_a123", "LOGNAME": "u0_a123"}
+        with mock.patch.dict(os.environ, android), mock.patch("getpass.getuser", return_value="u0_a123"):
+            os.environ.pop("CROSSTALK_USER", None)
+            self.assertEqual(user_name({}), "user")
+            self.assertEqual(user_name({"name": "Sam"}), "sam")
+            os.environ["LOGNAME"] = "Sam"
+            self.assertEqual(user_name({}), "sam")
         one = detect(config={"name": "sam"})
         self.assertEqual((one.role, one.name), ("user", "sam"))
         self.assertEqual(detect(config={"name": "sam"}).id, one.id)

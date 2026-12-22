@@ -1,3 +1,4 @@
+import errno
 import os
 import struct
 import tempfile
@@ -300,6 +301,17 @@ class AttachPolicyTests(unittest.TestCase):
             text = f"can't attach {tilde(str(path))}: its links go round in a loop"
             self.assertEqual(self.refused(self.policy, path), text)
             self.assertEqual(self.open_refused([path]), text)
+        # Windows with Python 3.12 or later can say a path through a looping folder isn't there; the folder says why.
+        stat = os.stat
+
+        def missing_through_a_loop(p, *args, **kwargs):
+            if Path(p).parent.name in ("loop-a", "loop-b"):  # Windows resolves loop-a/x to loop-b/x
+                raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(p))
+            return stat(p, *args, **kwargs)
+        with mock.patch("crosstalk.files.os.stat", missing_through_a_loop):
+            path = self.project / "loop-a" / "x"
+            self.assertEqual(self.refused(self.policy, path),
+                             f"can't attach {tilde(str(path))}: its links go round in a loop")
         # Outside the allowed places, it's refused like anything else there.
         symlink(self.root / "outside" / "loop-b", self.root / "outside" / "loop-a")
         symlink(self.root / "outside" / "loop-a", self.root / "outside" / "loop-b")
@@ -323,7 +335,7 @@ class AttachPolicyTests(unittest.TestCase):
                          f"can't attach {tilde(str(link / 'key.txt'))}: it leads elsewhere through a link, and agents "
                          f"can attach files from this project ({tilde(str(self.project))}), the temp folder "
                          f"({tilde(str(self.temp))}) and crosstalk's own attachments. {ASK_TO_ALLOW}")
-        (self.project / "src" / "app.py").write_text("app\n")
+        (self.project / "src" / "app.py").write_bytes(b"app\n")
         self.assertEqual(self.read([link / "src" / "app.py"], policy), [(b"app\n", "app.py")])
         # Another name that doesn't lead into the places doesn't count.
         symlink(self.secret, self.root / "outside" / "key")
@@ -344,8 +356,8 @@ class AttachPolicyTests(unittest.TestCase):
                           self.refused(policy, path))
 
     def test_opening_files(self):
-        (self.project / "src" / "app.py").write_text("print(1)\n")
-        (self.temp / "run.log").write_text("log\n")
+        (self.project / "src" / "app.py").write_bytes(b"print(1)\n")
+        (self.temp / "run.log").write_bytes(b"log\n")
         self.assertEqual(self.read([self.project / "src" / "app.py", self.temp / "run.log"]),
                          [(b"print(1)\n", "app.py"), (b"log\n", "run.log")])
         with self.policy.opened([self.temp / "run.log"]) as files:
@@ -407,7 +419,7 @@ class AttachPolicyTests(unittest.TestCase):
                     self.assertIn("became a link while crosstalk was opening it",
                                   self.open_refused([folder / "id_ed25519"]))
                 # Without a swap, the same file opens.
-                (self.temp / "run.log").write_text("log\n")
+                (self.temp / "run.log").write_bytes(b"log\n")
                 self.assertEqual(self.read([self.temp / "run.log"]), [(b"log\n", "run.log")])
 
     def test_a_link_swapped_in_and_out_again_is_refused(self):
@@ -444,7 +456,7 @@ class AttachPolicyTests(unittest.TestCase):
     def test_files_with_more_than_one_name_are_refused(self):
         # The same as above where hard links can't be made (Android): the file only says it has two names.
         notes = self.project / "notes.txt"
-        notes.write_text("notes\n")
+        notes.write_bytes(b"notes\n")
         fstat = os.fstat
 
         def two_names(fd):
@@ -480,7 +492,7 @@ class AttachPolicyTests(unittest.TestCase):
     def test_a_place_moved_away_or_replaced_by_a_link_no_longer_counts(self):
         place = self.root / "place"
         place.mkdir()
-        (place / "notes.txt").write_text("notes\n")
+        (place / "notes.txt").write_bytes(b"notes\n")
         policy = AttachPolicy(self.store, extra=[place])
         self.assertEqual(self.read([place / "notes.txt"], policy), [(b"notes\n", "notes.txt")])
         # The place is where it was when the policy was made; the folder that was there doesn't take it along.

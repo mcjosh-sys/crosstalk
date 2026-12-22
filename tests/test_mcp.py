@@ -7,7 +7,7 @@ import time
 import unittest
 from pathlib import Path
 
-from helpers import ASK_TO_ALLOW, McpClient, TempHome, png_bytes, symlink
+from helpers import ASK_TO_ALLOW, McpClient, TempHome, png_bytes, symlink, temp_folders
 
 from crosstalk.identity import git_root
 from crosstalk.store import Store
@@ -211,7 +211,7 @@ class McpTests(TempHome):
             return c.call("send", body="see", files=list(files))
 
         # The agent is told where it can attach files from.
-        places = (f"this project ({tilde(str(work / 'project'))}), the temp folder ({tilde(str(work / 'tmp'))}), the "
+        places = (f"this project ({tilde(str(work / 'project'))}), {temp_folders(tilde(str(work / 'tmp')))}, the "
                   f"places in CROSSTALK_ATTACH_PATHS ({tilde(str(work / 'shared'))}, {tilde(str(store))})")
         self.assertIn(f"Attach your own with send's `files`, from {places} or attachments you received.",
                       c.instructions)
@@ -290,12 +290,12 @@ class McpTests(TempHome):
         home = work / "home"
         (home / "notes.txt").write_text("notes\n")
         c = self.attach_server(work, CLAUDE_PROJECT_DIR=str(home), HOME=str(home), USERPROFILE=str(home))
-        self.assertIn(f"Attach your own with send's `files`, from the temp folder ({work / 'tmp'}) or attachments "
-                      "you received.", c.instructions)
+        temp = temp_folders(work / "tmp", home)
+        self.assertIn(f"Attach your own with send's `files`, from {temp} or attachments you received.", c.instructions)
         text, err = c.call("send", body="see", files=["notes.txt"])
         self.assertTrue(err)
-        self.assertEqual(text, f"can't attach ~{os.sep}notes.txt: agents can attach files from the temp folder "
-                               f"({work / 'tmp'}) and crosstalk's own attachments. {ASK_TO_ALLOW}")
+        self.assertEqual(text, f"can't attach ~{os.sep}notes.txt: agents can attach files from {temp} and crosstalk's "
+                               f"own attachments. {ASK_TO_ALLOW}")
 
     def test_the_allowed_places_dont_move_during_a_session(self):
         # They're worked out when the agent starts, so swapping the project or the temp folder for a link
@@ -315,7 +315,7 @@ class McpTests(TempHome):
             text, err = c.call("send", body="see", files=[path])
             self.assertTrue(err, text)
             self.assertIn(f"it leads elsewhere through a link, and agents can attach files from this project "
-                          f"({tilde(str(project))}), the temp folder ({tilde(str(tmp))})", text)
+                          f"({tilde(str(project))}), {temp_folders(tilde(str(tmp)))}", text)
         self.assertEqual(Store(self.home).messages("proj"), [])
 
     def test_a_git_repo_made_above_the_project_doesnt_widen_it(self):
@@ -333,8 +333,8 @@ class McpTests(TempHome):
         text, err = c.call("send", body="see", files=[str(env_file)])
         self.assertTrue(err)
         self.assertEqual(text, f"can't attach {tilde(str(env_file))}: agents can attach files from this project "
-                               f"({tilde(str(app))}), the temp folder ({tilde(str(work / 'tmp'))}) and crosstalk's "
-                               f"own attachments. {ASK_TO_ALLOW}")
+                               f"({tilde(str(app))}), {temp_folders(tilde(str(work / 'tmp')))} and crosstalk's own "
+                               f"attachments. {ASK_TO_ALLOW}")
         text, err = c.call("send", body="see", files=["notes.txt"])
         self.assertFalse(err, text)
         self.assertEqual(len(Store(self.home).messages("proj")), 2)

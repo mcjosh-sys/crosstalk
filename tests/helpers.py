@@ -12,6 +12,8 @@ from pathlib import Path
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+# A failed comparison shows the whole difference, so a CI log holds everything needed to see what went wrong.
+unittest.TestCase.maxDiff = None
 
 # Variables that change who crosstalk thinks it is; tests set what they need explicitly.
 IDENTITY_VARS = (
@@ -23,6 +25,18 @@ IDENTITY_VARS = (
 )
 # How the refusal of a file outside the places agents can attach from ends.
 ASK_TO_ALLOW = "Ask your user to add the folder to CROSSTALK_ATTACH_PATHS if it should be allowed."
+
+
+def temp_folders(temp, home=None) -> str:
+    """How a refusal names the temp folders an agent can attach from: `temp` is the agent's own, written as the
+    text shows it, and on macOS /tmp comes after it, unless /tmp holds the agent's home folder (see
+    system_temp_root). `home` is the agent's home folder, when it isn't this process's."""
+    from crosstalk.files import system_temp_root
+    from crosstalk.util import tilde
+    system = system_temp_root(home=home)
+    if system is None:
+        return f"the temp folder ({temp})"
+    return f"the temp folders ({temp}, {tilde(str(system))})"
 
 
 def png_bytes(width, height):

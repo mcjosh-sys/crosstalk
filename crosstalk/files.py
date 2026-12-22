@@ -169,13 +169,18 @@ def _resolve(path) -> Path | None:
 
 
 def _loops(path: Path) -> bool:
-    """Whether following the links in path goes round in a loop."""
-    try:
-        os.stat(path)
-    except OSError as e:
-        return e.errno == errno.ELOOP or getattr(e, "winerror", None) == 1921  # ERROR_CANT_RESOLVE_FILENAME
-    except ValueError:
-        return False
+    """Whether following the links in path goes round in a loop. The folders above it are
+    asked too, up to the first that leads somewhere: on Windows, Python 3.12 and later can
+    say that a path through a looping folder isn't there."""
+    for p in (path, *path.parents):
+        try:
+            os.stat(p)
+            return False  # from here up, every link leads somewhere
+        except OSError as e:
+            if e.errno == errno.ELOOP or getattr(e, "winerror", None) == 1921:  # ERROR_CANT_RESOLVE_FILENAME
+                return True
+        except ValueError:
+            return False
     return False
 
 

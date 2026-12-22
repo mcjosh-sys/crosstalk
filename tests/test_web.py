@@ -6,12 +6,14 @@ import json
 import queue
 import re
 import secrets
+import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest import mock
 from urllib.parse import urlencode, urlsplit
@@ -49,20 +51,31 @@ class WebServer:
         if not Path(home, "web.json").exists():
             r = set_password(home, PASSWORD)
             assert r.returncode == 0, r.stderr
+        # On Windows, close() stops it with Ctrl-Break. That goes to a whole process group, so the
+        # server gets one of its own; otherwise the tests would get it too.
+        group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {}
         self.proc = subprocess.Popen([sys.executable, "-m", "crosstalk", "web", "--port", "0", "--name", "sam", *args],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                     text=True, env=clean_env(CROSSTALK_HOME=home), cwd=ROOT)
+                                     text=True, env=clean_env(CROSSTALK_HOME=home), cwd=ROOT, **group)
         self.lines = lines = queue.Queue()
         threading.Thread(target=lambda: [lines.put(x) for x in self.proc.stdout], daemon=True).start()
-        first = lines.get(timeout=20)
-        m = re.search(r"(http://\S+)", first)
-        assert m, first
-        self.url = m.group(1)
-        parts = urlsplit(self.url)
-        self.host, self.port = parts.hostname, parts.port
-        self.ident = re.search(r"as (\S+),", lines.get(timeout=5)).group(1)
-        self.cookie_name = f"crosstalk_{self.port}"
-        self.session = self.login(PASSWORD) if sign_in else None
+        try:
+            first = lines.get(timeout=20)
+            m = re.search(r"(http://\S+)", first)
+            assert m, first
+            self.url = m.group(1)
+            parts = urlsplit(self.url)
+            self.host, self.port = parts.hostname, parts.port
+            self.ident = re.search(r"as (\S+),", lines.get(timeout=5)).group(1)
+            self.cookie_name = f"crosstalk_{self.port}"
+            self.session = self.login(PASSWORD) if sign_in else None
+        except Exception as e:
+            # Stop it, so it isn't left running, and show what it said.
+            self.proc.kill()
+            self.proc.wait(10)
+            err = self.proc.stderr.read()
+            self.close()
+            raise AssertionError(f"crosstalk web didn't start; it wrote {err!r} to stderr") from e
 
     def login(self, password, headers=None):
         """Sign in with the form; returns the session cookie's value, or None."""
@@ -136,13 +149,20 @@ class WebServer:
         raise AssertionError("the event stream didn't end")
 
     def close(self):
-        self.proc.terminate()
+        """Ask the server to stop, so it can clean up, and kill it if it doesn't. On Windows,
+        terminate() kills it outright, so it gets Ctrl-Break there; elsewhere, SIGTERM."""
         try:
+            if self.proc.poll() is None:
+                self.proc.send_signal(signal.CTRL_BREAK_EVENT if sys.platform == "win32" else signal.SIGTERM)
             self.proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            self.proc.kill()
-        self.proc.stdout.close()
-        self.proc.stderr.close()
+            pass  # killed below
+        finally:  # also when it couldn't be asked to stop, so it isn't left running
+            if self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait()
+            self.proc.stdout.close()
+            self.proc.stderr.close()
 
 
 class WebTests(TempHome):
@@ -664,12 +684,23 @@ class WebTests(TempHome):
             out += w.lines.get(timeout=5)
         self.assertIn("anyone on the network who has the password", out)
 
+    def test_starting_doesnt_look_up_host_names(self):
+        # Where the machine's name doesn't resolve, as on GitHub's macOS runners, looking up the name of the
+        # address the server listens on takes 35 seconds or more.
+        def lookup(*args):
+            raise AssertionError("looked up a host name")
+        with mock.patch("socket.getfqdn", lookup), mock.patch("socket.gethostbyaddr", lookup):
+            httpd = web._Server(("127.0.0.1", 0), BaseHTTPRequestHandler)
+        httpd.server_close()
+        self.assertEqual(httpd.server_name, "127.0.0.1")
+
     def test_stopping_marks_the_page_offline(self):
         w = self.start()
         conn, resp = w.events()
         w.next_event(resp, "hello")
         w.close()
         conn.close()
+        self.assertEqual(w.proc.returncode, 0)  # it stopped by itself, rather than being killed
         rec = Store(self.home).get_client(w.ident)
         self.assertFalse(rec["connected"])
         self.assertEqual(rec["via"], "web")
