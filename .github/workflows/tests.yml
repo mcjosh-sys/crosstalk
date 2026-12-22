@@ -43,12 +43,14 @@ jobs:
         # Dev mode reports unclosed files and sockets; -W error fails the run on any warning, deprecations included.
         run: python -X dev -W error -m unittest discover -s tests -v
 
-  # macOS runners are scarce: of two jobs, one often waits so long that it's never given a runner. So one job runs
-  # the tests with each Python in turn.
+  # macOS runners are scarce, so one job runs the tests with each Python in turn. It runs on Intel: since late 2026
+  # GitHub often can't find an arm64 runner (macos-latest, macos-15) and cancels the job after 15 minutes. Intel
+  # runners are a pool of their own, and crosstalk is pure Python, so what it tests is macOS itself. Go back to
+  # macos-latest when arm64 runners come freely again, or when GitHub retires its last Intel image.
   test-macos:
-    name: Tests (macos-latest, Python 3.9 and 3.x)
+    name: Tests (macOS, Python 3.9 and 3.x)
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
