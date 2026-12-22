@@ -409,7 +409,12 @@ class McpServer:
 
     def _tools(self) -> list:
         ch_desc = f"Channel name; defaults to #{self.default}, this project's channel."
-        ro = {"readOnlyHint": True, "openWorldHint": False}
+        # Every tool states all four hints. Nothing leaves this machine's store, so none is open-world.
+        def hints(read_only=False, destructive=False, idempotent=False) -> dict:
+            return {"readOnlyHint": read_only, "destructiveHint": destructive,
+                    "idempotentHint": idempotent, "openWorldHint": False}
+
+        ro = hints(read_only=True, idempotent=True)
         return [
             {
                 "name": "send",
@@ -434,7 +439,7 @@ class McpServer:
                     },
                     "required": ["body"],
                 },
-                "annotations": {"openWorldHint": False},
+                "annotations": hints(),
             },
             {
                 "name": "read",
@@ -447,7 +452,7 @@ class McpServer:
                         "limit": {"type": "integer", "description": f"At most this many (default {READ_LIMIT})."},
                     },
                 },
-                "annotations": {"openWorldHint": False},
+                "annotations": hints(),
             },
             {
                 "name": "wait",
@@ -463,7 +468,7 @@ class McpServer:
                                                    "Use less if your client times tool calls out sooner."},
                     },
                 },
-                "annotations": {"openWorldHint": False},
+                "annotations": hints(),
             },
             {
                 "name": "history",
@@ -509,7 +514,7 @@ class McpServer:
                     },
                     "required": ["channel"],
                 },
-                "annotations": {"openWorldHint": False},
+                "annotations": hints(idempotent=True),
             },
             {
                 "name": "leave",
@@ -519,7 +524,7 @@ class McpServer:
                     "properties": {"channel": {"type": "string", "description": "Channel name."}},
                     "required": ["channel"],
                 },
-                "annotations": {"openWorldHint": False},
+                "annotations": hints(idempotent=True),
             },
             {
                 "name": "whoami",

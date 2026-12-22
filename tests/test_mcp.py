@@ -35,8 +35,20 @@ class McpTests(TempHome):
         self.assertIn("claude/channel", res["capabilities"]["experimental"])
         self.assertIn("claude-aaaa", res["instructions"])
         self.assertIn("#proj", res["instructions"])
-        names = [t["name"] for t in c.request("tools/list")["result"]["tools"]]
+        tools = c.request("tools/list")["result"]["tools"]
+        names = [t["name"] for t in tools]
         self.assertEqual(names, ["send", "read", "wait", "history", "who", "channels", "join", "leave", "whoami"])
+        # (readOnly, destructive, idempotent, openWorld); directories reject a tool missing any of them.
+        expected = {"send": (False, False, False, False), "read": (False, False, False, False),
+                    "wait": (False, False, False, False), "history": (True, False, True, False),
+                    "who": (True, False, True, False), "channels": (True, False, True, False),
+                    "join": (False, False, True, False), "leave": (False, False, True, False),
+                    "whoami": (True, False, True, False)}
+        for t in tools:
+            a = t["annotations"]
+            got = tuple(a[k] for k in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"))
+            self.assertTrue(all(isinstance(v, bool) for v in got), t["name"])
+            self.assertEqual(got, expected[t["name"]], t["name"])
         self.assertEqual(c.request("ping")["result"], {})
         text, err = c.call("nope")
         self.assertTrue(err)
