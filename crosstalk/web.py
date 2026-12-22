@@ -34,7 +34,6 @@ import sys
 import threading
 import time
 import unicodedata
-from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -791,12 +790,16 @@ def make_handler(app: WebApp, *, loopback: bool, secure: bool = False):
             return is_loopback(host)
 
         def _session_cookie(self, name: str = "") -> str:
-            try:
-                jar = SimpleCookie(self.headers.get("Cookie") or "")
-            except CookieError:
-                return ""
-            morsel = jar.get(name or self.cookie_name)
-            return morsel.value if morsel else ""
+            # Read by hand: http.cookies drops every cookie in the header when it finds one it doesn't like (a
+            # space in a value, say), and cookies aren't kept apart by port, so this page gets those of any other
+            # server on the same host, such as a dev server on localhost.
+            name = name or self.cookie_name
+            for part in "; ".join(self.headers.get_all("Cookie") or ()).split(";"):
+                key, sep, value = part.partition("=")
+                if sep and key.strip() == name:
+                    value = value.strip()
+                    return value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '"' else value
+            return ""
 
         def _cookies(self) -> tuple:
             """The session cookie, and over HTTPS also the one the browser may still have from
