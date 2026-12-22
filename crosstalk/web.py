@@ -61,7 +61,6 @@ PEOPLE_DAYS = 3  # offline members of the page's channels stay listed this long
 UPLOAD_SECONDS = 6 * 3600  # an uploaded file waits this long for the message it's attached to
 MAX_PENDING = 40  # uploaded files waiting for their message
 FILE_CSP = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox"
-LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
 MIN_PASSWORD = 8
 MAX_LOGIN_REQUEST = 4096
 SESSION_SECONDS = 30 * 24 * 3600  # a sign-in lasts this long, renewed while the page is used
@@ -73,7 +72,13 @@ SCRYPT_MAXMEM = 64 * 1024 * 1024
 
 
 def is_loopback(host: str) -> bool:
-    return host in LOOPBACK_NAMES or host.startswith("127.")
+    """Whether host is this device's own name or address: localhost, 127.x.x.x or ::1. Not a
+    name that only starts like one, such as 127.0.0.1.example.com, which anyone can point
+    at 127.0.0.1 (DNS rebinding)."""
+    if host.lower() == "localhost":
+        return True
+    address = _address(host)
+    return address is not None and address.is_loopback
 
 
 def lan_address() -> str | None:
