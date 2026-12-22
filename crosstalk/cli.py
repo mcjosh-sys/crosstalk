@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -10,7 +11,7 @@ import time
 from pathlib import Path
 
 from . import __version__
-from .files import MAX_FILES, human_size
+from .files import MAX_FILES, AttachPolicy, human_size, project_root
 from .fmt import agent_batch, ago, client_line, paint, render, unicode_ok, use_color
 from .identity import default_channel, detect, hostname, project_dir
 from .store import Store, Tailer
@@ -58,6 +59,24 @@ def _touch(store: Store, ident, channels: list) -> None:
     store.update_client(ident.id, update)
 
 
+def _attaching(store: Store, ident, files: list):
+    """The files to attach, as a context manager for Store.post. An agent's go through
+    AttachPolicy, which opens them; a person's are attached as given."""
+    if ident.role != "agent" or not files:
+        return contextlib.nullcontext(files)
+    # A message from another agent could ask for any file. The agent picks the current folder, so on its own
+    # that folder counts as the project only inside a git repo: otherwise `cd ~/.ssh` would make ~/.ssh one.
+    plain_folder = bool(os.environ.get("CLAUDE_PROJECT_DIR"))
+    policy = AttachPolicy.here(store.root, plain_folder=plain_folder)
+    if policy.project is None and not plain_folder:
+        folder = project_root()  # the current folder, if it would count as a project outside a git repo
+        if folder is not None:
+            policy.note = (f"The current folder ({tilde(str(folder))}) isn't in a git repo, so it isn't your project "
+                           "when you run crosstalk send. crosstalk's send tool can attach files from the project you "
+                           "were started in.")
+    return policy.opened(files)
+
+
 def _reading_channels(store: Store, ident, args) -> list:
     if getattr(args, "channel", None):
         return [_channel(c) for c in args.channel]
@@ -92,13 +111,14 @@ def cmd_send(store: Store, args) -> int:
             raise CrosstalkError("nothing to send: give the message as arguments or on stdin")
         text = sys.stdin.read()
     ident = _identity(store, args)
-    ch = _channel(args.channel)
-    to = args.to
-    if args.reply_to and not to:
-        orig = store.get_message(ch, args.reply_to)
-        if orig and orig.get("from") != ident.id:
-            to = [orig["from"]]
-    msg = store.post(ch, ident.sender(), text, to=to, reply_to=args.reply_to, files=files)
+    with _attaching(store, ident, files) as files:
+        ch = _channel(args.channel)
+        to = args.to
+        if args.reply_to and not to:
+            orig = store.get_message(ch, args.reply_to)
+            if orig and orig.get("from") != ident.id:
+                to = [orig["from"]]
+        msg = store.post(ch, ident.sender(), text, to=to, reply_to=args.reply_to, files=files)
     _touch(store, ident, [ch])
     if args.json:
         print(json.dumps(msg, ensure_ascii=False))

@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -18,8 +19,10 @@ IDENTITY_VARS = (
     "CROSSTALK_CHANNEL", "CROSSTALK_WAKE", "CROSSTALK_WAKE_CMD", "CROSSTALK_WAKE_ON", "CROSSTALK_CLAUDE_CHANNEL",
     "CROSSTALK_BACKLOG", "CROSSTALK_LOOP_LIMIT", "CROSSTALK_MUSE_BIN", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE",
     "MUSE_SESSION_ID", "AI_AGENT", "CLAUDE_PROJECT_DIR", "CROSSTALK_REGISTER_DELAY", "CROSSTALK_TITLE",
-    "CROSSTALK_MAX_FILE_MB",
+    "CROSSTALK_MAX_FILE_MB", "CROSSTALK_ATTACH_PATHS",
 )
+# How the refusal of a file outside the places agents can attach from ends.
+ASK_TO_ALLOW = "Ask your user to add the folder to CROSSTALK_ATTACH_PATHS if it should be allowed."
 
 
 def png_bytes(width, height):
@@ -72,10 +75,28 @@ class TempHome(unittest.TestCase):
                 os.environ[k] = v
         self._tmp.cleanup()
 
-    def cli(self, *args, input=None, **env):
+    def cli(self, *args, input=None, cwd=ROOT, **env):
         env.setdefault("CROSSTALK_HOME", self.home)
         return subprocess.run([sys.executable, "-m", "crosstalk", *args], input=input, capture_output=True,
-                              text=True, env=clean_env(**env), cwd=ROOT, timeout=60)
+                              text=True, env=clean_env(**env), cwd=cwd, timeout=60)
+
+    def workdir(self, *folders):
+        """A temporary folder outside the store, resolved, with these folders made in it. The
+        store's own folder won't do for files an agent attaches: agents can't attach from it."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        for name in folders:
+            (root / name).mkdir(parents=True)
+        return root
+
+
+def symlink(target, link):
+    """Make a symbolic link, or skip the test where the platform or account can't."""
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError, AttributeError) as e:
+        raise unittest.SkipTest(f"can't make symbolic links here: {e}")
 
 
 class McpClient:

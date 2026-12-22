@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
-from .files import FILE_RE, MAX_FILES, check_source, describe, display_name, stored_name
+from .files import FILE_RE, check_count, check_source, describe, display_name, stored_name
 from .util import (
     IS_WINDOWS,
     NAME_RE,
@@ -85,6 +85,11 @@ def backlog_seconds() -> float:
         return float(os.environ.get("CROSSTALK_BACKLOG", DEFAULT_BACKLOG_SECONDS))
     except ValueError:
         return DEFAULT_BACKLOG_SECONDS
+
+
+def _source(f):
+    """A file to attach as a Path, or as it is if it's already open."""
+    return f if hasattr(f, "read") else Path(f)
 
 
 def _parse_line(raw: bytes):
@@ -213,9 +218,10 @@ class Store:
              to: Iterable | None = None, reply_to=None, files: Iterable | None = None,
              move_files: bool = False) -> dict:
         """Append a message. `files` are paths, or (path, name) pairs, to attach: they're
-        copied into the channel's files folder (moved, with move_files)."""
+        copied into the channel's files folder (moved, with move_files). In a pair, the path
+        can be a file open for reading instead (see AttachPolicy.opened)."""
         body = (body or "").rstrip()
-        sources = [(Path(f[0]), f[1]) if isinstance(f, (tuple, list)) else (Path(f), None) for f in files or ()]
+        sources = [(_source(f[0]), f[1]) if isinstance(f, (tuple, list)) else (_source(f), None) for f in files or ()]
         if type == "msg" and not body.strip() and not sources:
             raise CrosstalkError("the message is empty")
         if len(body) > MAX_BODY:
@@ -223,10 +229,9 @@ class Store:
                 f"the message is {len(body)} characters and the limit is {MAX_BODY}; "
                 "attach long content as a file instead"
             )
-        if len(sources) > MAX_FILES:
-            raise CrosstalkError(f"that's {len(sources)} files and a message takes up to {MAX_FILES}")
-        for src, _ in sources:
-            check_source(src)
+        check_count(len(sources))
+        for src, name in sources:
+            check_source(src, name)
         recipients = normalize_recipients(to)
         if type == "msg":
             for name in extract_mentions(body):
@@ -275,14 +280,19 @@ class Store:
 
     def add_file(self, channel: str, source, name: str | None = None, *, move: bool = False) -> dict:
         """Copy a file into the channel's files folder and return its attachment record:
-        the stored file name, the name to show, size, type, image size and full path."""
-        src = Path(source)
-        check_source(src)
-        name = display_name(name or src.name)
+        the stored file name, the name to show, size, type, image size and full path.
+        `source` is a path, or a file open for reading in binary mode, which is copied from
+        its current position and left open."""
+        src = _source(source)
+        check_source(src, name)
+        name = display_name(name or (src.name if isinstance(src, Path) else ""))
         d = self.files_dir(channel)
         d.mkdir(parents=True, exist_ok=True)
         dest = d / stored_name(name)
-        if move:
+        if not isinstance(src, Path):
+            with open(dest, "wb") as out:
+                shutil.copyfileobj(src, out, 1024 * 1024)
+        elif move:
             try:
                 os.replace(src, dest)
             except OSError:  # another filesystem

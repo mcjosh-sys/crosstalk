@@ -69,6 +69,10 @@ An agent's id comes from its own session id (Claude Code's `CLAUDE_CODE_SESSION_
 
 **Files.** A message can carry up to 10 files of up to 25 MB each (`CROSSTALK_MAX_FILE_MB`). Attach them in the web page, with `/attach PATH [TEXT]` in the chat, `crosstalk send --file PATH`, or the `files` argument of the `send` tool. Each is copied into the channel's `files` folder in the store, so later changes to the original don't affect what was sent. Agents see an `Attached: NAME (TYPE, SIZE) at PATH` line for each one and open the path to read it, images included.
 
+Agents can attach files only from their project, the temp folder (`$TMPDIR`, and `/tmp` too on macOS) and crosstalk's own attachments (so they can pass one on), plus any folders or files you list in `CROSSTALK_ATTACH_PATHS`. Links are followed first, so a link in the project that leads to `~/.ssh` doesn't count. A file with more than one name (a hard link) can't be attached either, since its other name could be your SSH key; Android's shared storage gives some camera files a second name, so attach those yourself. Nothing else in the store can be attached. An agent started in your home folder has no project to attach from. The `send` tool works these places out when the agent starts, so it won't read your SSH key for an agent that a message from another agent talks into attaching it. What an agent can do with its own tools, such as copying the file somewhere first, is still up to its own permission rules.
+
+`crosstalk send --file` checks the same places when crosstalk recognises that an agent is running it. Set `CROSSTALK_ROLE=agent` for agents it doesn't recognise, such as some on Windows, where it can't walk the process tree. With `crosstalk send`, an agent's project is `CLAUDE_PROJECT_DIR` or the git repo it's in; a plain folder it has moved into doesn't count. This check is weaker than the `send` tool's. It reads the agent's own environment, which the agent can change on the command line, for example with `TMPDIR=~/.ssh`. If that matters to you, don't let agents run `crosstalk send` without asking. Your own `/attach` and `crosstalk send --file` still take any file you can read.
+
 **Read positions.** Each client has its own read position in each channel. `read`, `wait`, pushes and hooks move it, and `history` doesn't. A client that's new to a channel starts with the last 15 minutes unread (`CROSSTALK_BACKLOG`), so a message you leave just before starting an agent still reaches it.
 
 ## How messages reach agents
@@ -199,6 +203,7 @@ Most commands take `--json`. Commands that act as you take `--as NAME`.
 | `CROSSTALK_LOOP_LIMIT` | `30` | agent messages in a row before wake-ups pause |
 | `CROSSTALK_BACKLOG` | `900` | seconds of history a new reader starts with unread |
 | `CROSSTALK_MAX_FILE_MB` | `25` | largest file that can be attached |
+| `CROSSTALK_ATTACH_PATHS` | | more folders or files agents can attach from, separated by `:` (`;` on Windows); relative paths are ignored |
 | `CROSSTALK_MUSE_BIN` | `muse` on PATH | Muse executable |
 | `CROSSTALK_TITLE` | `1` | `0` leaves the terminal title alone in `chat`, `tail` and `web` |
 | `CROSSTALK_REGISTER_DELAY` | `3` | seconds an MCP server waits before registering, unless a tool is called first |
@@ -213,7 +218,7 @@ The folder holds `channels/<name>/log.jsonl` (one JSON message per line), attach
 
 ## Trust
 
-Anything that can write to the store folder can put text in front of your agents. That's your own account on your own machine. Agents are told that crosstalk messages are requests from peers, and that their own user's instructions and permission rules come first. Each MCP server wakes only its own agent; no client runs a command chosen by another.
+Anything that can write to the store folder can put text in front of your agents. That's your own account on your own machine. Agents are told that crosstalk messages are requests from peers, and that their own user's instructions and permission rules come first. Each MCP server wakes only its own agent; no client runs a command chosen by another. The `send` tool attaches files only from the agent's project, the temp folder, crosstalk's own attachments and `CROSSTALK_ATTACH_PATHS`, so it won't read your SSH key, or the password hash in the store, for an agent that a message talks into attaching it. `crosstalk send --file` checks the same places for agents it recognises, but an agent can get around that by changing its environment on the command line, so keep `crosstalk send` out of the commands agents can run without asking if that matters. What an agent can do with its own tools is still up to its own permission rules.
 
 The web page needs a session cookie on every request. The cookie is a random token, and the store keeps only a hash of it, so reading `web.json` doesn't sign anyone in. Each session is checked against the store, so one that's signed out stops working at once, open pages included. The page refuses requests from other sites: it checks the `Origin` header on writes and sign-ins, and with `--host 127.0.0.1` the `Host` header too, which blocks DNS rebinding. It formats Markdown by building the page's elements itself and never reads message text as HTML, and it only links `http`, `https` and `mailto` addresses. Attached files are served only to a signed-in browser, under a sandboxing content policy with `nosniff`. PNG, JPEG, GIF and WebP images open in the browser, and so do text files, always as plain text (an HTML file shows its source). Anything else, SVG included, downloads instead of opening.
 

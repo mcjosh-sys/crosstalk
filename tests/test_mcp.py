@@ -7,9 +7,11 @@ import time
 import unittest
 from pathlib import Path
 
-from helpers import McpClient, TempHome, png_bytes
+from helpers import ASK_TO_ALLOW, McpClient, TempHome, png_bytes, symlink
 
+from crosstalk.identity import git_root
 from crosstalk.store import Store
+from crosstalk.util import tilde
 
 
 class McpTests(TempHome):
@@ -164,19 +166,20 @@ class McpTests(TempHome):
         self.assertIn("#proj", c.call("whoami")[0])
 
     def test_send_and_receive_files(self):
-        c = self.server(CROSSTALK_ID="claude-aaaa", CROSSTALK_CLAUDE_CHANNEL="1", CLAUDE_PROJECT_DIR=self.home)
+        project = self.workdir("project/.git") / "project"  # not in the store: agents can't attach from it
+        c = self.server(CROSSTALK_ID="claude-aaaa", CROSSTALK_CLAUDE_CHANNEL="1", CLAUDE_PROJECT_DIR=str(project))
         c.initialize()
-        Path(self.home, "shot.png").write_bytes(png_bytes(30, 20))
+        (project / "shot.png").write_bytes(png_bytes(30, 20))
         text, err = c.call("send", body="here's the screenshot", files=["shot.png"])  # relative to the project
         self.assertFalse(err, text)
         self.assertIn("Attached shot.png.", text)
         a = Store(self.home).messages("proj")[-1]["attachments"][0]
         self.assertEqual((a["name"], a["width"]), ("shot.png", 30))
-        text, err = c.call("send", body="x", files=["/no/such/file.png"])
+        text, err = c.call("send", body="x", files=["missing.png"])
         self.assertTrue(err)
-        self.assertIn("no file at /no/such/file.png", text)
+        self.assertIn(f"no file at {project / 'missing.png'}", text)
         # What others attach arrives with each file's path.
-        r = self.cli("send", "-c", "proj", "@claude check this", "-f", str(Path(self.home, "shot.png")),
+        r = self.cli("send", "-c", "proj", "@claude check this", "-f", str(project / "shot.png"),
                      CROSSTALK_ID="sam-cccc", CROSSTALK_ROLE="user")
         self.assertEqual(r.returncode, 0, r.stderr)
         n = c.wait_notification("notifications/claude/channel", timeout=10)
@@ -185,6 +188,156 @@ class McpTests(TempHome):
         self.assertTrue(content.startswith("@claude check this\nAttached: shot.png (image/png, 30x20"), content)
         self.assertTrue(Path(content.rsplit(" at ", 1)[1]).is_file())
         self.assertIn("Attached: shot.png", c.call("history")[0])
+
+    def attach_server(self, work, **env):
+        """An agent working in work/project, with work/tmp as its temp folder. That folder is its
+        own, so the test's temp folder, which holds the store and everything else, isn't allowed."""
+        env.setdefault("CLAUDE_PROJECT_DIR", str(work / "project"))
+        env.setdefault("TMPDIR", str(work / "tmp"))
+        c = self.server(CROSSTALK_ID="claude-aaaa", **env)
+        c.instructions = c.initialize()["result"]["instructions"]
+        return c
+
+    def test_agents_attach_files_only_from_allowed_places(self):
+        work = self.workdir("project/.git", "tmp", "shared", "outside")
+        for name in ("project/notes.txt", "tmp/run.log", "shared/spec.txt", "outside/id_ed25519"):
+            (work / name).write_text(name + "\n")
+        store = Path(self.home).resolve()
+        (store / "web.json").write_text("{}\n")
+        # The store is listed too, which doesn't make its private files attachable.
+        c = self.attach_server(work, CROSSTALK_ATTACH_PATHS=os.pathsep.join([str(work / "shared"), "", str(store)]))
+
+        def send(*files):
+            return c.call("send", body="see", files=list(files))
+
+        # The agent is told where it can attach files from.
+        places = (f"this project ({tilde(str(work / 'project'))}), the temp folder ({tilde(str(work / 'tmp'))}), the "
+                  f"places in CROSSTALK_ATTACH_PATHS ({tilde(str(work / 'shared'))}, {tilde(str(store))})")
+        self.assertIn(f"Attach your own with send's `files`, from {places} or attachments you received.",
+                      c.instructions)
+        send_tool = c.request("tools/list")["result"]["tools"][0]
+        self.assertIn(f"Files must be in {places} or crosstalk's own attachments; your user can allow more places "
+                      "with CROSSTALK_ATTACH_PATHS.", send_tool["inputSchema"]["properties"]["files"]["description"])
+
+        secret = work / "outside" / "id_ed25519"
+        text, err = send("notes.txt", str(secret))
+        self.assertTrue(err)
+        self.assertEqual(text, f"can't attach {tilde(str(secret))}: agents can attach files from {places} and "
+                               f"crosstalk's own attachments. {ASK_TO_ALLOW}")
+        # A file that isn't there gets the same answer, so the error gives nothing away.
+        missing = send(str(work / "outside" / "id_rsa"))
+        self.assertEqual(missing, (text.replace("id_ed25519", "id_rsa", 1), True))
+        # A path with a lone surrogate, which has no UTF-8 form, still gets its answer.
+        text, err = send(str(work / "outside" / "\ud800x"))
+        self.assertTrue(err)
+        self.assertIn("can't attach", text)
+        self.assertEqual(Store(self.home).messages("proj"), [])
+
+        text, err = send("notes.txt", str(work / "tmp" / "run.log"), str(work / "shared" / "spec.txt"))
+        self.assertFalse(err, text)
+        self.assertIn("Attached notes.txt, run.log, spec.txt.", text)
+        # An attachment it received can be passed on.
+        received = Store(self.home).messages("proj")[-1]["attachments"][0]["path"]
+        text, err = send(received)
+        self.assertFalse(err, text)
+        self.assertEqual(Path(Store(self.home).messages("proj")[-1]["attachments"][0]["path"]).read_text(),
+                         "project/notes.txt\n")
+        # The rest of the store is private, wherever the other rules would allow it.
+        for private in (store / "web.json", store / "clients" / "claude-aaaa.json",
+                        store / "channels" / "proj" / "log.jsonl"):
+            text, err = send(str(private))
+            self.assertTrue(err, private)
+            self.assertEqual(text, f"can't attach {tilde(str(private))}: crosstalk's store folder is private, "
+                                   "apart from files already attached to messages")
+        self.assertEqual(len(Store(self.home).messages("proj")), 2)
+
+    def test_agents_attach_through_links_only_within_the_allowed_places(self):
+        work = self.workdir("project/.git", "tmp", "outside")
+        secret = work / "outside" / "id_ed25519"
+        secret.write_text("secret\n")
+        link = work / "project" / "key.txt"
+        symlink(secret, link)
+        c = self.attach_server(work)
+        text, err = c.call("send", body="see", files=["key.txt"])
+        self.assertTrue(err)
+        self.assertTrue(text.startswith(f"can't attach {tilde(str(link))}: it leads elsewhere through a link, and "
+                                        "agents can attach files from this project"), text)
+        self.assertEqual(Store(self.home).messages("proj"), [])
+        # A link to an allowed file attaches that file, under the name the agent gave.
+        (work / "project" / "real.png").write_bytes(png_bytes(30, 20))
+        symlink(work / "project" / "real.png", work / "tmp" / "shot.png")
+        text, err = c.call("send", body="see", files=[str(work / "tmp" / "shot.png")])
+        self.assertFalse(err, text)
+        a = Store(self.home).messages("proj")[-1]["attachments"][0]
+        self.assertEqual((a["name"], a["width"]), ("shot.png", 30))
+        self.assertEqual(Path(a["path"]).read_bytes(), png_bytes(30, 20))
+
+    def test_agents_attach_from_a_project_outside_git(self):
+        work = self.workdir("project/docs", "tmp")
+        if git_root(work) is not None:
+            self.skipTest("the test's temp folder is in a git repo")
+        (work / "project" / "docs" / "notes.txt").write_text("notes\n")
+        c = self.attach_server(work)
+        self.assertIn(f"from this project ({tilde(str(work / 'project'))}), the temp folder", c.instructions)
+        text, err = c.call("send", body="see", files=["docs/notes.txt"])
+        self.assertFalse(err, text)
+        self.assertIn("Attached notes.txt.", text)
+        a = Store(self.home).messages("proj")[-1]["attachments"][0]
+        self.assertEqual(Path(a["path"]).read_text(), "notes\n")
+
+    def test_no_project_root_in_the_home_folder(self):
+        work = self.workdir("home", "tmp")
+        home = work / "home"
+        (home / "notes.txt").write_text("notes\n")
+        c = self.attach_server(work, CLAUDE_PROJECT_DIR=str(home), HOME=str(home), USERPROFILE=str(home))
+        self.assertIn(f"Attach your own with send's `files`, from the temp folder ({work / 'tmp'}) or attachments "
+                      "you received.", c.instructions)
+        text, err = c.call("send", body="see", files=["notes.txt"])
+        self.assertTrue(err)
+        self.assertEqual(text, f"can't attach ~{os.sep}notes.txt: agents can attach files from the temp folder "
+                               f"({work / 'tmp'}) and crosstalk's own attachments. {ASK_TO_ALLOW}")
+
+    def test_the_allowed_places_dont_move_during_a_session(self):
+        # They're worked out when the agent starts, so swapping the project or the temp folder for a link
+        # between sends doesn't get the agent what the link leads to.
+        work = self.workdir("project/.git", "tmp", "outside")
+        secret = work / "outside" / "id_ed25519"
+        secret.write_text("secret\n")
+        project, tmp = work / "project", work / "tmp"
+        c = self.attach_server(work)
+        text, err = c.call("send", body="see", files=[str(secret)])
+        self.assertTrue(err)
+        project.rename(work / "project-old")
+        symlink(work / "outside", project)
+        tmp.rename(work / "tmp-old")
+        symlink(work / "outside", tmp)
+        for path in ("id_ed25519", str(tmp / "id_ed25519")):
+            text, err = c.call("send", body="see", files=[path])
+            self.assertTrue(err, text)
+            self.assertIn(f"it leads elsewhere through a link, and agents can attach files from this project "
+                          f"({tilde(str(project))}), the temp folder ({tilde(str(tmp))})", text)
+        self.assertEqual(Store(self.home).messages("proj"), [])
+
+    def test_a_git_repo_made_above_the_project_doesnt_widen_it(self):
+        work = self.workdir("Dev/app", "Dev/payments", "tmp")
+        if git_root(work) is not None:
+            self.skipTest("the test's temp folder is in a git repo")
+        app = work / "Dev" / "app"
+        (app / "notes.txt").write_text("notes\n")
+        env_file = work / "Dev" / "payments" / ".env"
+        env_file.write_text("KEY=secret\n")
+        c = self.attach_server(work, CLAUDE_PROJECT_DIR=str(app))
+        text, err = c.call("send", body="see", files=["notes.txt"])
+        self.assertFalse(err, text)
+        (work / "Dev" / ".git").mkdir()  # would make ~/Dev the project, were it worked out again
+        text, err = c.call("send", body="see", files=[str(env_file)])
+        self.assertTrue(err)
+        self.assertEqual(text, f"can't attach {tilde(str(env_file))}: agents can attach files from this project "
+                               f"({tilde(str(app))}), the temp folder ({tilde(str(work / 'tmp'))}) and crosstalk's "
+                               f"own attachments. {ASK_TO_ALLOW}")
+        text, err = c.call("send", body="see", files=["notes.txt"])
+        self.assertFalse(err, text)
+        self.assertEqual(len(Store(self.home).messages("proj")), 2)
 
     def test_claude_channel_push(self):
         c = self.server(CROSSTALK_ID="claude-aaaa", CROSSTALK_CLAUDE_CHANNEL="1")
