@@ -444,6 +444,19 @@ class WebTests(TempHome):
         self.assertEqual(w.json("GET", "/api/state")[0], 200)
         self.assertEqual(w.status_with(old), 401)
 
+    def test_other_cookies_dont_get_in_the_way(self):
+        # Cookies aren't kept apart by port, so the page gets those of anything else on the same host, which
+        # needn't follow the rules.
+        w = self.start()
+        mine = f"{w.cookie_name}={w.session}"
+        for others in ("theme=dark mode", "flag", 'consent={"ads":false}', "a/b=1", "path=/x", "x=\u00e9",
+                       f"{w.cookie_name}x=1", f"x{w.cookie_name}=1"):
+            for cookie in (f"{others}; {mine}", f"{mine}; {others}", f'{w.cookie_name}="{w.session}"; {others}'):
+                r, _ = w.request("GET", "/api/state", auth=False, headers={"Cookie": cookie})
+                self.assertEqual(r.status, 200, cookie)
+        r, _ = w.request("GET", "/api/state", auth=False, headers={"Cookie": "theme=dark mode"})
+        self.assertEqual(r.status, 401)
+
     def test_needs_a_password(self):
         r = self.cli("web", "--port", "0", input="")  # not a terminal, so it can't ask
         self.assertEqual(r.returncode, 2)
