@@ -65,18 +65,21 @@ crosstalk web --tls-cert cert.pem --tls-key key.pem
 
 The certificate and key are PEM files, and can be one file (then leave out `--tls-key`). The key can't have a passphrase. To use them every time, set `CROSSTALK_TLS_CERT` and `CROSSTALK_TLS_KEY` instead. Some ways to get a certificate:
 
-- **Tailscale:** if your devices are on a tailnet, `tailscale cert my-pc.tail1234.ts.net` gets one that browsers trust for the machine's tailnet name. Open the page by that name.
+- **Tailscale:** if your devices are on a tailnet, `tailscale cert my-pc.tail1234.ts.net` gets one that browsers trust for the machine's tailnet name, in `my-pc.tail1234.ts.net.crt` and `.key`. If you ran it with `sudo`, `chown` both files to yourself. Open the page by that name: `crosstalk web` shows its address that way. It's a Let's Encrypt certificate, good for weeks rather than years, so run `tailscale cert` again from time to time (weekly from cron, say).
 - **mkcert** makes one from a certificate authority of your own, which you install on each device that opens the page.
 - **openssl** makes a self-signed one (on Termux, `pkg install openssl-tool` first). List the names and addresses you'll open the page by:
 
   ```sh
   openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj /CN=crosstalk \
-    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:192.168.1.23" -keyout key.pem -out cert.pem
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:192.168.1.23" \
+    -addext extendedKeyUsage=serverAuth -keyout key.pem -out cert.pem
   ```
 
   Browsers warn about a certificate they don't know. Before you accept the warning, check that the browser shows the SHA-256 fingerprint `crosstalk web` printed. If it does, nobody on the network has put a certificate of their own in its place.
 
-A renewed certificate, as from `tailscale cert` or certbot, is used within seconds, without a restart. Typing `http://` sends the browser on to `https://`. Over HTTPS, the session cookie is marked `Secure`, so the browser sends it only over HTTPS. That matters on this machine too, because cookies aren't kept apart by port: without HTTPS, the browser also sends the cookie to anything else you open on the same host, such as a dev server an agent runs on `localhost:3000`.
+`crosstalk web` prints the names the certificate is for; a browser warns about any other. A renewed certificate, as from `tailscale cert` or certbot, is used within seconds, without a restart. Typing `http://` sends the browser on to `https://`.
+
+Sign-ins don't carry over from plain HTTP: each browser signs in once more over HTTPS, so a cookie someone read off the network before is no use to them. Over HTTPS the cookie is marked `Secure`. Opened by its network address or tailnet name, the page's cookie then goes only over HTTPS: not to a plain HTTP server on another port of that host, and not with the first request when someone types `http://`. Browsers count `localhost` and `127.0.0.1` as secure, though, so a page opened by one of those shares its cookie with anything else you open by that name, such as a dev server an agent runs at `http://localhost:3000`: cookies are kept apart by host name, not by port. To keep it from local servers like that, open the page by another name, or in a browser profile of its own.
 
 Without a certificate, on a network you don't trust, run `crosstalk web --host 127.0.0.1`, which keeps the page to this device, and reach it from elsewhere through an SSH tunnel (`ssh -L 7600:127.0.0.1:7600 my-phone`).
 
@@ -232,7 +235,7 @@ Most commands take `--json`. Commands that act as you take `--as NAME`.
 | `CROSSTALK_MUSE_BIN` | `muse` on PATH | Muse executable |
 | `CROSSTALK_TITLE` | `1` | `0` leaves the terminal title alone in `chat`, `tail` and `web` |
 | `CROSSTALK_TLS_CERT` | | certificate (PEM) to serve the web page over HTTPS with, as `--tls-cert` |
-| `CROSSTALK_TLS_KEY` | | its private key (PEM), as `--tls-key`, if it's in a file of its own |
+| `CROSSTALK_TLS_KEY` | | its private key (PEM), if it's in a file of its own; used with `CROSSTALK_TLS_CERT`, as `--tls-key` |
 | `CROSSTALK_REGISTER_DELAY` | `3` | seconds an MCP server waits before registering, unless a tool is called first |
 | `CROSSTALK_DEBUG` | | log server activity to stderr |
 
@@ -247,7 +250,7 @@ The folder holds `channels/<name>/log.jsonl` (one JSON message per line), attach
 
 Anything that can write to the store folder can put text in front of your agents. That's your own account on your own machine. Agents are told that crosstalk messages are requests from peers, and that their own user's instructions and permission rules come first. Each MCP server wakes only its own agent; no client runs a command chosen by another. The `send` tool attaches files only from the agent's project, the temp folder, crosstalk's own attachments and `CROSSTALK_ATTACH_PATHS`, so it won't read your SSH key, or the password hash in the store, for an agent that a message talks into attaching it. `crosstalk send --file` checks the same places for agents it recognises, but an agent can get around that by changing its environment on the command line, so keep `crosstalk send` out of the commands agents can run without asking if that matters. What an agent can do with its own tools is still up to its own permission rules.
 
-The web page needs a session cookie on every request. The cookie is a random token, and the store keeps only a hash of it, so reading `web.json` doesn't sign anyone in. Over HTTPS it's marked `Secure`; over plain HTTP, anything listening on another port of the same host gets it from the browser too (see [HTTPS](#https)). Each session is checked against the store, so one that's signed out stops working at once, open pages included. The page refuses requests from other sites: it checks the `Origin` header on writes and sign-ins, and with `--host 127.0.0.1` the `Host` header too, which blocks DNS rebinding. It formats Markdown by building the page's elements itself and never reads message text as HTML, and it only links `http`, `https` and `mailto` addresses. Attached files are served only to a signed-in browser, under a sandboxing content policy with `nosniff`. PNG, JPEG, GIF and WebP images open in the browser, and so do text files, always as plain text (an HTML file shows its source). Anything else, SVG included, downloads instead of opening.
+The web page needs a session cookie on every request. The cookie is a random token, and the store keeps only a hash of it, so reading `web.json` doesn't sign anyone in. Over HTTPS it's marked `Secure`, and only sign-ins made over HTTPS count. Cookies aren't kept apart by port, so a server on another port of the same host name can get it from the browser (see [HTTPS](#https)). Each session is checked against the store, so one that's signed out stops working at once, open pages included. The page refuses requests from other sites: it checks the `Origin` header on writes and sign-ins, and with `--host 127.0.0.1` the `Host` header too, which blocks DNS rebinding. It formats Markdown by building the page's elements itself and never reads message text as HTML, and it only links `http`, `https` and `mailto` addresses. Attached files are served only to a signed-in browser, under a sandboxing content policy with `nosniff`. PNG, JPEG, GIF and WebP images open in the browser, and so do text files, always as plain text (an HTML file shows its source). Anything else, SVG included, downloads instead of opening.
 
 ## Development
 

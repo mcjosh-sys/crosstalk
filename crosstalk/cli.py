@@ -231,8 +231,13 @@ def cmd_web(store: Store, args) -> int:
         return 0
     chans = [_channel(c) for c in args.channels]
     port = DEFAULT_PORT if args.port is None else args.port
-    cert = args.tls_cert or os.environ.get("CROSSTALK_TLS_CERT", "").strip() or None
-    key = args.tls_key or os.environ.get("CROSSTALK_TLS_KEY", "").strip() or None
+    # The key from the environment goes with the certificate from there, not with one given here, which can
+    # hold its key itself.
+    if args.tls_cert:
+        cert, key = args.tls_cert, args.tls_key
+    else:
+        cert = os.environ.get("CROSSTALK_TLS_CERT", "").strip() or None
+        key = args.tls_key or os.environ.get("CROSSTALK_TLS_KEY", "").strip() or None
     if key and not cert:
         raise CrosstalkError("a key without a certificate: give --tls-cert (or CROSSTALK_TLS_CERT) too")
     tls = TLS(cert, key) if cert else None  # before anything else, so a mistake in them shows at once
@@ -526,7 +531,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "default: $CROSSTALK_TLS_CERT)")
     s.add_argument("--tls-key", metavar="FILE",
                    help="the certificate's private key (PEM), if it's in a file of its own "
-                        "(default: $CROSSTALK_TLS_KEY)")
+                        "(default: $CROSSTALK_TLS_KEY, with $CROSSTALK_TLS_CERT)")
     once = s.add_mutually_exclusive_group()
     once.add_argument("--set-password", action="store_true",
                       help="set the page's password and exit (typed twice, or one line on stdin); "
