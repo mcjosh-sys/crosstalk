@@ -455,8 +455,13 @@ class WebTests(TempHome):
 
     def test_rejects_other_hosts_and_cross_site_posts(self):
         w = self.start()
-        r, _ = w.request("GET", "/api/state", headers={"Host": "evil.example:80"})
-        self.assertEqual(r.status, 403)
+        # Names that only start like a loopback address are anyone's to point at 127.0.0.1 (DNS rebinding).
+        for host in ("evil.example:80", f"127.evil.example:{w.port}", f"127.0.0.1.nip.io:{w.port}"):
+            r, _ = w.request("GET", "/api/state", headers={"Host": host})
+            self.assertEqual(r.status, 403, host)
+        for host in (f"localhost:{w.port}", f"LocalHost:{w.port}", f"127.0.0.2:{w.port}", f"[::1]:{w.port}"):
+            r, _ = w.request("GET", "/api/state", headers={"Host": host})
+            self.assertEqual(r.status, 200, host)
         self.assertIsNone(w.login(PASSWORD, headers={"Origin": "http://evil.example"}))
         self.assertIsNone(w.login(PASSWORD, headers={"Sec-Fetch-Site": "cross-site"}))
         self.assertIsNotNone(w.login(PASSWORD, headers={"Origin": f"http://{w.host}:{w.port}"}))
@@ -957,7 +962,7 @@ class HttpsTests(TempHome):
         self.assertEqual(r.getheader("Location"), f"https://127.0.0.1:{w.port}/api/state?x=1")
         self.assertEqual(r.getheader("Cache-Control"), "no-store")
         # Like any request to a loopback address, one for another host name is refused (DNS rebinding).
-        for host in ("evil.example", f"evil.example:{w.port}", "", "127.0.0.1:1\tx"):
+        for host in ("evil.example", f"evil.example:{w.port}", f"127.evil.example:{w.port}", "", "127.0.0.1:1\tx"):
             with socket.create_connection((w.host, w.port), timeout=10) as s:
                 s.sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
                 data = b""
