@@ -26,6 +26,7 @@ import secrets
 import shutil
 import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import threading
@@ -1212,6 +1213,13 @@ class _Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def server_bind(self):
+        # HTTPServer's own server_bind also looks up the full name of the address it listens on, which nothing
+        # here uses. Where the machine's name doesn't resolve, as on GitHub's macOS runners, that lookup takes 35
+        # seconds or more, and the page can't be opened until it's done.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 
 class _Server6(_Server):
     address_family = socket.AF_INET6
@@ -1272,7 +1280,9 @@ def serve_web(store: Store, channels: list, *, host: str = "0.0.0.0", port: int 
     def _exit(*_):
         raise SystemExit(0)
 
-    for sig in ("SIGTERM", "SIGHUP"):
+    # Ctrl-C arrives as KeyboardInterrupt. Ctrl-Break in a Windows console arrives as SIGBREAK, which
+    # would otherwise end the process at once and leave the page showing as online.
+    for sig in ("SIGTERM", "SIGHUP", "SIGBREAK"):
         if hasattr(signal, sig):
             try:
                 signal.signal(getattr(signal, sig), _exit)

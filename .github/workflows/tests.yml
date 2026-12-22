@@ -1,0 +1,111 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to a branch makes its older runs pointless. Runs on main all finish, so each commit there gets a result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    # A pull request from a branch in this repository already ran on its push.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        # The oldest Python crosstalk supports, and the newest release.
+        python: ["3.9", "3.x"]
+        # There's no Python 3.9 for newer Ubuntu releases than 24.04.
+        exclude:
+          - os: ubuntu-latest
+            python: "3.9"
+        include:
+          - os: ubuntu-24.04
+            python: "3.9"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run the tests
+        # Dev mode reports unclosed files and sockets; -W error fails the run on any warning, deprecations included.
+        run: python -X dev -W error -m unittest discover -s tests -v
+
+  # macOS runners are scarce, so one job runs the tests with each Python in turn. It runs on Intel: since late 2026
+  # GitHub often can't find an arm64 runner (macos-latest, macos-15) and cancels the job after 15 minutes. Intel
+  # runners are a pool of their own, and crosstalk is pure Python, so what it tests is macOS itself. Go back to
+  # macos-latest when arm64 runners come freely again, or when GitHub retires its last Intel image.
+  test-macos:
+    name: Tests (macOS, Python 3.9 and 3.x)
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.9"
+      - name: Run the tests with Python 3.9
+        run: python -X dev -W error -m unittest discover -s tests -v
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: ${{ !cancelled() }}
+        with:
+          python-version: "3.x"
+      - name: Run the tests with the latest Python
+        # Even when the tests failed with 3.9, so both results show.
+        if: ${{ !cancelled() }}
+        run: python -X dev -W error -m unittest discover -s tests -v
+
+  package:
+    name: Package (${{ matrix.os }})
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # A pure Python package installs on macOS as it does on Linux, and macOS runners are the scarcest.
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+      - name: Build the sdist, and the wheel from it
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+      - name: Install the wheel in a clean virtual environment
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          if [ -d "$RUNNER_TEMP/venv/Scripts" ]; then bin="$RUNNER_TEMP/venv/Scripts"; else bin="$RUNNER_TEMP/venv/bin"; fi
+          "$bin/python" -m pip install dist/*.whl
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Use the installed command
+        # Away from the checkout, so only the installed package can be imported.
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          CROSSTALK_HOME: ${{ runner.temp }}/store
+        run: |
+          crosstalk --version
+          python -c "from importlib.resources import files; assert all((files('crosstalk') / f).is_file() for f in ('web.html', 'login.html'))"
+          crosstalk send -c ci "hello from CI"
+          crosstalk history -c ci | grep "hello from CI"

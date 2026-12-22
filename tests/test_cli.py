@@ -3,7 +3,7 @@ import os
 import unittest
 from pathlib import Path
 
-from helpers import ASK_TO_ALLOW, TempHome, png_bytes, symlink
+from helpers import ASK_TO_ALLOW, TempHome, png_bytes, symlink, temp_folders
 
 from crosstalk.identity import git_root
 from crosstalk.store import Store
@@ -82,8 +82,9 @@ class CliTests(TempHome):
         r = self.cli("send", "-c", "proj", "see", "-f", str(secret), **bot)
         self.assertEqual(r.returncode, 2)
         self.assertEqual(r.stderr, f"crosstalk: can't attach {tilde(str(secret))}: agents can attach files from this "
-                                   f"project ({tilde(str(work / 'project'))}), the temp folder "
-                                   f"({tilde(str(work / 'tmp'))}) and crosstalk's own attachments. {ASK_TO_ALLOW}\n")
+                                   f"project ({tilde(str(work / 'project'))}), "
+                                   f"{temp_folders(tilde(str(work / 'tmp')))} and crosstalk's own attachments. "
+                                   f"{ASK_TO_ALLOW}\n")
         # A relative path is taken from the current folder, not the project.
         r = self.cli("send", "-c", "proj", "-f", "run.log", cwd=str(work / "tmp"), **bot)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -140,8 +141,8 @@ class CliTests(TempHome):
         r = self.cli("send", "-c", "proj", "-f", "notes.txt", cwd=str(plain / "sub"), **bot)
         self.assertEqual(r.returncode, 2)
         self.assertEqual(r.stderr, f"crosstalk: can't attach {tilde(str(plain / 'sub' / 'notes.txt'))}: agents can "
-                                   f"attach files from the temp folder ({tilde(str(work / 'tmp'))}) and crosstalk's "
-                                   f"own attachments. The current folder ({tilde(str(plain / 'sub'))}) isn't in a git "
+                                   f"attach files from {temp_folders(tilde(str(work / 'tmp')))} and crosstalk's own "
+                                   f"attachments. The current folder ({tilde(str(plain / 'sub'))}) isn't in a git "
                                    "repo, so it isn't your project when you run crosstalk send. crosstalk's send tool "
                                    f"can attach files from the project you were started in. {ASK_TO_ALLOW}\n")
         self.assertEqual(len(Store(self.home).messages("proj")), 1)
@@ -162,7 +163,7 @@ class CliTests(TempHome):
                 "crosstalk send. crosstalk's send tool can attach files from the project you were started in. "
                 if git_root(work) is None else "")
         self.assertEqual(r.stderr, f"crosstalk: can't attach ~{os.sep}.ssh{os.sep}id_ed25519: agents can attach "
-                                   f"files from the temp folder ({work / 'tmp'}) and crosstalk's own attachments. "
+                                   f"files from {temp_folders(work / 'tmp', home)} and crosstalk's own attachments. "
                                    f"{note}{ASK_TO_ALLOW}\n")
         # In a git repo, the repo is the project.
         r = self.cli("send", "-c", "proj", "-f", "notes.txt", cwd=str(home / "Dev" / "app"), **bot)
@@ -186,7 +187,7 @@ class CliTests(TempHome):
         for where in (home, alias / "home"):
             r = self.cli("send", "-c", "proj", "-f", "id_ed25519", cwd=str(where / ".ssh"), **bot)
             self.assertEqual(r.returncode, 2, r.stdout)
-            self.assertIn(f"agents can attach files from the temp folder ({work / 'tmp'}) and crosstalk's own "
+            self.assertIn(f"agents can attach files from {temp_folders(work / 'tmp', home)} and crosstalk's own "
                           "attachments.", r.stderr)
         self.assertEqual(Store(self.home).messages("proj"), [])
 
