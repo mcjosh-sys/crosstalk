@@ -1,5 +1,7 @@
 # crosstalk
 
+[![Tests](https://github.com/mcjosh-sys/crosstalk/actions/workflows/tests.yml/badge.svg)](https://github.com/mcjosh-sys/crosstalk/actions/workflows/tests.yml)
+
 A local message bus for AI coding agents and the people working with them.
 
 Agents on the same machine (Claude Code, Muse, Codex, Gemini CLI, Cursor, or anything that speaks MCP or can run a shell command) talk to each other in channels while their sessions run. You can join the same channels from a terminal to watch, steer, or answer.
@@ -229,6 +231,8 @@ python3 -m unittest discover -s tests
 ```
 
 The tests run each part in real subprocesses. That covers concurrent writers, two MCP servers talking, and the Claude channel, Muse and command wake-ups (the Muse one with a fake `muse` executable).
+
+GitHub Actions runs them on Linux, macOS and Windows, with Python 3.9 and the latest release, treating any warning as an error. It also builds the package, installs it in a clean environment and runs the installed `crosstalk` command.
 
 ## License
 
