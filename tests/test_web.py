@@ -1,19 +1,27 @@
+import base64
+import hashlib
+import hmac
 import http.client
 import json
 import queue
 import re
+import secrets
+import socket
 import subprocess
 import sys
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 from urllib.parse import urlencode, urlsplit
 
 from helpers import ROOT, TempHome, clean_env, png_bytes
 
+from crosstalk import web
 from crosstalk.store import Store
-from crosstalk.web import WebAuth
+from crosstalk.util import write_json_atomic
+from crosstalk.web import MAX_SESSIONS, SESSION_SECONDS, WebAuth
 
 PASSWORD = "correct horse"
 
@@ -23,10 +31,18 @@ def set_password(home, password):
                           capture_output=True, text=True, env=clean_env(CROSSTALK_HOME=home), cwd=ROOT, timeout=60)
 
 
-class WebServer:
-    """Runs `crosstalk web --port 0`, signs in and talks to it over HTTP."""
+def run_out(path, token):
+    """Make a stored session one that has run out. It stays in web.json, as such a session
+    does until something writes the file and prunes it."""
+    data = json.loads(path.read_text())
+    data["sessions"][web._token_key(token)]["expires"] = int(time.time()) - 1
+    write_json_atomic(path, data)  # a new file, so every cached copy is read again
 
-    def __init__(self, home, *args, local=True):
+
+class WebServer:
+    """Runs `crosstalk web --port 0`, signs in (unless sign_in is False) and talks to it over HTTP."""
+
+    def __init__(self, home, *args, local=True, sign_in=True):
         self.home = home
         if local:
             args = ("--host", "127.0.0.1", *args)
@@ -46,7 +62,7 @@ class WebServer:
         self.host, self.port = parts.hostname, parts.port
         self.ident = re.search(r"as (\S+),", lines.get(timeout=5)).group(1)
         self.cookie_name = f"crosstalk_{self.port}"
-        self.session = self.login(PASSWORD)
+        self.session = self.login(PASSWORD) if sign_in else None
 
     def login(self, password, headers=None):
         """Sign in with the form; returns the session cookie's value, or None."""
@@ -78,6 +94,11 @@ class WebServer:
         r, data = self.request(method, path, body, **kw)
         return r.status, json.loads(data or b"{}")
 
+    def status_with(self, session, path="/api/state"):
+        """The status of a GET made with another session cookie."""
+        r, _ = self.request("GET", path, auth=False, headers={"Cookie": f"{self.cookie_name}={session}"})
+        return r.status
+
     def events(self):
         conn = http.client.HTTPConnection(self.host, self.port, timeout=15)
         conn.request("GET", "/api/events", headers={"Host": f"{self.host}:{self.port}",
@@ -101,6 +122,19 @@ class WebServer:
                 return json.loads(line[6:])
         raise AssertionError(f"no {name} event")
 
+    @staticmethod
+    def stream_ends(resp, timeout=10):
+        """Read an event stream until the server closes it. Fails if it's still open after
+        timeout seconds, so a stream that never ends can't hang the tests."""
+        deadline = time.time() + timeout
+        try:
+            while time.time() < deadline:
+                if not resp.fp.readline():
+                    return
+        except socket.timeout:
+            pass
+        raise AssertionError("the event stream didn't end")
+
     def close(self):
         self.proc.terminate()
         try:
@@ -112,8 +146,8 @@ class WebServer:
 
 
 class WebTests(TempHome):
-    def start(self, *args):
-        w = WebServer(self.home, *args)
+    def start(self, *args, **kw):
+        w = WebServer(self.home, *args, **kw)
         self.addCleanup(w.close)
         return w
 
@@ -156,14 +190,29 @@ class WebTests(TempHome):
 
     def test_sessions_run_out_and_renew(self):
         w = self.start()
-        auth = WebAuth(Path(self.home, "web.json"))
-        r, _ = w.request("GET", "/api/state", auth=False,
-                         headers={"Cookie": f"{w.cookie_name}={auth.new_session(seconds=-1)}"})
-        self.assertEqual(r.status, 401)
-        # Opening the page late in a sign-in's life starts a new one.
-        r, _ = w.request("GET", "/", auth=False, headers={"Cookie": f"{w.cookie_name}={auth.new_session(seconds=60)}"})
+        path = Path(self.home, "web.json")
+        auth = WebAuth(path)
+        # A session that ran out is refused while it's still in web.json. Only a write prunes
+        # it, and on a quiet server that can take weeks.
+        ran_out = auth.new_session(seconds=60)
+        run_out(path, ran_out)
+        self.assertEqual(w.status_with(ran_out), 401)
+        r, body = w.request("GET", "/", auth=False, headers={"Cookie": f"{w.cookie_name}={ran_out}"})
+        self.assertIn(b'type="password"', body)
+        self.assertIsNone(r.getheader("Set-Cookie"))  # opening the page doesn't renew it
+        self.assertIn(web._token_key(ran_out), json.loads(path.read_text())["sessions"])
+        # Opening the page late in a sign-in's life renews the same session.
+        late = auth.new_session(seconds=60)
+        self.assertLess(auth.session_expiry(late), time.time() + 120)
+        r, _ = w.request("GET", "/", auth=False, headers={"Cookie": f"{w.cookie_name}={late}"})
         self.assertEqual(r.status, 200)
-        self.assertTrue(r.getheader("Set-Cookie").startswith(w.cookie_name + "="))
+        cookie = r.getheader("Set-Cookie")
+        self.assertTrue(cookie.startswith(f"{w.cookie_name}={late};"), cookie)
+        max_age = int(re.search(r"Max-Age=(\d+)", cookie).group(1))
+        self.assertAlmostEqual(max_age, SESSION_SECONDS, delta=60)
+        self.assertGreater(auth.session_expiry(late), time.time() + SESSION_SECONDS - 60)
+        r, _ = w.request("GET", "/api/state", auth=False, headers={"Cookie": f"{w.cookie_name}={late}"})
+        self.assertEqual(r.status, 200)
 
     def test_too_many_wrong_passwords(self):
         w = self.start()
@@ -184,7 +233,7 @@ class WebTests(TempHome):
             w.next_event(resp, "hello")
             r = set_password(self.home, "a new password")
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(resp.read().strip(), b"")  # an open event stream ends too
+            w.stream_ends(resp)  # an open event stream ends too
         finally:
             conn.close()
         self.assertEqual(w.json("GET", "/api/state")[0], 401)
@@ -193,9 +242,169 @@ class WebTests(TempHome):
 
     def test_sign_out(self):
         w = self.start()
+        other = w.login(PASSWORD)
+        conn, resp = w.events()
+        try:
+            w.next_event(resp, "hello")
+            r, _ = w.request("POST", "/api/logout", {})
+            self.assertEqual(r.status, 200)
+            self.assertIn("Max-Age=0", r.getheader("Set-Cookie"))
+            w.stream_ends(resp)  # the open event stream ends too
+        finally:
+            conn.close()
+        # The cookie stops working, even where a copy of it was kept.
+        self.assertEqual(w.json("GET", "/api/state")[0], 401)
+        r, body = w.request("GET", "/")
+        self.assertIn(b'type="password"', body)
+        # Other browsers stay signed in.
+        self.assertEqual(w.status_with(other), 200)
+
+    def test_signing_in_again_ends_the_old_session(self):
+        # A browser can show the sign-in form while it still has a cookie, say in a second
+        # tab. Signing in there replaces that cookie's session, so nothing is left behind.
+        w = self.start()
+        first = w.session
+        w.session = w.login(PASSWORD, headers={"Cookie": f"{w.cookie_name}={first}"})
+        self.assertNotIn(first, (None, w.session))
+        self.assertEqual(w.status_with(first), 401)
+        self.assertEqual(len(json.loads(Path(self.home, "web.json").read_text())["sessions"]), 1)
         r, _ = w.request("POST", "/api/logout", {})
         self.assertEqual(r.status, 200)
-        self.assertIn("Max-Age=0", r.getheader("Set-Cookie"))
+        self.assertEqual([w.status_with(s) for s in (first, w.session)], [401, 401])
+
+    def test_sign_out_everywhere(self):
+        w = self.start()
+        sessions = [w.session, w.login(PASSWORD)]
+        status, out = w.json("POST", "/api/logout", {"everywhere": True})
+        self.assertEqual((status, out["everywhere"]), (200, True))
+        self.assertEqual([w.status_with(s) for s in sessions], [401, 401])
+        # The password stays the same.
+        self.assertIsNotNone(w.login(PASSWORD))
+
+    def test_sign_out_all_command(self):
+        w = self.start()
+        sessions = [w.session, w.login(PASSWORD)]
+        conn, resp = w.events()
+        try:
+            w.next_event(resp, "hello")
+            r = self.cli("web", "--sign-out-all")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("signed out every browser (2 sign-ins)", r.stdout)
+            w.stream_ends(resp)  # the running server notices, and the open event stream ends
+        finally:
+            conn.close()
+        self.assertEqual([w.status_with(s) for s in sessions], [401, 401])
+        self.assertEqual(w.status_with(w.login(PASSWORD)), 200)
+        r = self.cli("web", "--sign-out-all")
+        self.assertIn("1 sign-in)", r.stdout)
+        r = self.cli("web", "--sign-out-all")
+        self.assertIn("no browser was signed in", r.stdout)
+
+    def test_signing_in_and_out_when_web_json_cant_be_saved(self):
+        w = self.start()
+        # A folder where the lock file goes stands in for a full disk or a read-only store.
+        lock = Path(self.home, ".web.lock")
+        lock.unlink()
+        lock.mkdir()
+        for _ in range(web.LOGIN_ATTEMPTS):
+            r, body = w.request("POST", "/login", form={"password": PASSWORD}, auth=False)
+            self.assertEqual(r.status, 503)
+            self.assertIsNone(r.getheader("Set-Cookie"))
+            self.assertIn(b"Couldn&#x27;t save the sign-in", body)
+        for everywhere in (False, True):
+            r, data = w.request("POST", "/api/logout", {"everywhere": everywhere})
+            self.assertEqual(r.status, 503)
+            self.assertIn("web.json couldn't be saved", json.loads(data)["error"])
+            self.assertIsNone(r.getheader("Set-Cookie"))  # still signed in, so the cookie stays
+        self.assertEqual(w.json("GET", "/api/state")[0], 200)
+        # The commands say so too, without a traceback.
+        for args, text in ((("--sign-out-all",), None), (("--set-password",), "another password\n")):
+            r = self.cli("web", *args, input=text)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("web.json couldn't be saved", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(w.json("GET", "/api/state")[0], 200)
+        lock.rmdir()
+        # The right password didn't count as a wrong one.
+        self.assertIsNotNone(w.login(PASSWORD))
+
+    def test_a_web_json_that_cant_be_read_stops_signing_in_and_out(self):
+        w = self.start()
+        path = Path(self.home, "web.json")
+        good = path.read_text()
+        conn, resp = w.events()
+        try:
+            w.next_event(resp, "hello")
+            path.write_text(good + ",")  # as from a hand edit
+            w.stream_ends(resp)  # nobody is let in meanwhile
+        finally:
+            conn.close()
+        # Every request without a session says why, instead of 401, which open pages take for a sign-out: they
+        # keep trying to reconnect instead of saying "You're signed out".
+        for method, route, body in (("GET", "/api/events", None), ("GET", "/api/state", None),
+                                    ("POST", "/api/send", {"channel": "proj", "body": "hi"})):
+            status, data = w.json(method, route, body)
+            self.assertEqual((status, data.get("error")), (503, web.UNREADABLE), route)
+        r, body = w.request("GET", "/", auth=False)
+        self.assertEqual(r.status, 503)
+        self.assertIn(b"web.json can&#x27;t be read", body)
+        r, body = w.request("POST", "/login", form={"password": PASSWORD}, auth=False)
+        self.assertEqual(r.status, 503)
+        self.assertIn(b"web.json can&#x27;t be read", body)
+        self.assertIsNone(r.getheader("Set-Cookie"))
+        # Signing out says nothing ended, instead of "sign in first", which the page would take for a sign-out.
+        r, data = w.request("POST", "/api/logout", {})
+        self.assertEqual(r.status, 503)
+        self.assertIn("web.json can't be read", json.loads(data)["error"])
+        self.assertIsNone(r.getheader("Set-Cookie"))
+        # Mended, the session is back, since nothing ended it.
+        path.write_text(good)
+        self.assertEqual(w.json("GET", "/api/state")[0], 200)
+
+    def test_starting_with_a_web_json_that_cant_be_read(self):
+        # Not a first run, so it doesn't ask for a new password, which would replace the file.
+        Path(self.home, "web.json").write_text('{"password": ')
+        r = subprocess.run([sys.executable, "-m", "crosstalk", "web", "--port", "0", "--host", "127.0.0.1"],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+                           env=clean_env(CROSSTALK_HOME=self.home), cwd=ROOT)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(r.stderr, f"crosstalk: {web.UNREADABLE}\n")
+        self.assertEqual(Path(self.home, "web.json").read_text(), '{"password": ')
+
+    def test_only_hashes_of_sessions_are_stored(self):
+        w = self.start()
+        saved = Path(self.home, "web.json").read_text()
+        self.assertNotIn(w.session, saved)
+        data = json.loads(saved)
+        self.assertNotIn("secret", data)
+        key = base64.urlsafe_b64encode(hashlib.sha256(w.session.encode()).digest()).decode().rstrip("=")
+        self.assertEqual(list(data["sessions"]), [key])
+        rec = data["sessions"][key]
+        self.assertAlmostEqual(rec["expires"] - rec["created"], SESSION_SECONDS, delta=2)
+
+    def test_old_cookies_are_refused(self):
+        # Before sessions were stored, a cookie was its expiry, a random part and an HMAC
+        # of both, keyed with a secret in web.json.
+        self.assertEqual(set_password(self.home, PASSWORD).returncode, 0)
+        path = Path(self.home, "web.json")
+        data = json.loads(path.read_text())
+        data["secret"] = secret = secrets.token_urlsafe(32)
+        path.write_text(json.dumps(data))
+        body = f"{int(time.time()) + 3600}.{secrets.token_urlsafe(9)}"
+        mac = base64.urlsafe_b64encode(hmac.new(secret.encode(), body.encode(), hashlib.sha256).digest())
+        old = body + "." + mac.decode().rstrip("=")
+        # Right after an upgrade, before anyone signs in, the key that signed it is still there.
+        w = self.start(sign_in=False)
+        self.assertEqual(w.status_with(old), 401)
+        r, body = w.request("GET", "/", auth=False, headers={"Cookie": f"{w.cookie_name}={old}"})
+        self.assertIn(b'type="password"', body)
+        self.assertIsNone(r.getheader("Set-Cookie"))
+        self.assertEqual(json.loads(path.read_text()).get("secret"), secret)
+        # The old key goes with the first sign-in.
+        w.session = w.login(PASSWORD)
+        self.assertNotIn("secret", json.loads(path.read_text()))
+        self.assertEqual(w.json("GET", "/api/state")[0], 200)
+        self.assertEqual(w.status_with(old), 401)
 
     def test_needs_a_password(self):
         r = self.cli("web", "--port", "0", input="")  # not a terminal, so it can't ask
@@ -464,6 +673,149 @@ class WebTests(TempHome):
         rec = Store(self.home).get_client(w.ident)
         self.assertFalse(rec["connected"])
         self.assertEqual(rec["via"], "web")
+
+
+class WebAuthTests(TempHome):
+    def setUp(self):
+        super().setUp()
+        self.store = Store(self.home)
+        web.set_password(self.store, PASSWORD)
+        self.path = web.web_file(self.store)
+        self.auth = WebAuth(self.path)
+
+    def saved(self):
+        return json.loads(self.path.read_text())
+
+    def test_a_sign_in_racing_a_new_password_leaves_no_session(self):
+        check = web.check_password
+
+        def slow_check(password, rec):
+            ok = check(password, rec)
+            web.set_password(self.store, "a new password")  # while the old one was being checked
+            return ok
+
+        with mock.patch.object(web, "check_password", slow_check):
+            self.assertEqual(self.auth.login("192.0.2.1", PASSWORD), (None, 0))
+        self.assertEqual(self.saved()["sessions"], {})
+        self.assertIsNotNone(self.auth.login("192.0.2.1", "a new password")[0])
+        self.assertEqual(len(self.saved()["sessions"]), 1)
+
+    def test_writers_in_parallel_keep_every_session(self):
+        # Each WebAuth stands for a process of its own, like a server and the CLI. Every
+        # write reads the file afresh under the lock, so none undoes another.
+        tokens, lock = [], threading.Lock()
+
+        def sign_ins():
+            auth = WebAuth(self.path)
+            auth.session_expiry("warm")  # it has read the file once, as a running server has
+            made = [auth.new_session() for _ in range(5)]
+            with lock:
+                tokens.extend(made)
+        threads = [threading.Thread(target=sign_ins) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+        self.assertEqual(len(tokens), 40)
+        self.assertEqual(set(self.saved()["sessions"]), {web._token_key(t) for t in tokens})
+        self.assertTrue(all(self.auth.session_expiry(t) > 0 for t in tokens))
+
+    def test_expired_sessions_go_and_the_number_is_capped(self):
+        now = int(time.time())
+        data = self.saved()
+        data["sessions"] = {"ran-out": {"created": now - 100, "expires": now - 1}}
+        data["sessions"].update({f"s{i}": {"created": now, "expires": now + 1000 + i} for i in range(MAX_SESSIONS)})
+        data["kept"] = "unknown keys stay"
+        self.path.write_text(json.dumps(data))
+        token = self.auth.new_session()
+        data = self.saved()
+        self.assertEqual(len(data["sessions"]), MAX_SESSIONS)
+        self.assertNotIn("ran-out", data["sessions"])
+        self.assertNotIn("s0", data["sessions"])  # the one that runs out soonest made room
+        self.assertIn("s1", data["sessions"])
+        self.assertEqual(data["kept"], "unknown keys stay")
+        self.assertGreater(self.auth.session_expiry(token), now + SESSION_SECONDS - 60)
+
+    def test_a_session_that_ran_out_is_refused_before_it_is_pruned(self):
+        # Only a write prunes sessions that ran out, so until then each check looks at when
+        # the session ends.
+        token = self.auth.new_session(seconds=60)
+        run_out(self.path, token)
+        self.assertEqual(self.auth.session_expiry(token), 0)
+        self.assertIn(web._token_key(token), self.saved()["sessions"])
+        self.assertEqual(self.auth.renew(token), 0)  # it isn't brought back either
+        self.assertNotIn(web._token_key(token), self.saved()["sessions"])
+
+    def test_renewing_and_ending_sessions(self):
+        token = self.auth.new_session(seconds=60)
+        self.assertGreater(self.auth.renew(token), time.time() + SESSION_SECONDS - 60)
+        self.assertTrue(self.auth.end_session(token))
+        self.assertEqual(self.auth.session_expiry(token), 0)
+        self.assertEqual(self.auth.renew(token), 0)  # an ended session isn't brought back
+        self.assertNotIn(web._token_key(token), self.saved()["sessions"])
+        self.assertFalse(self.auth.end_session(token))
+        self.assertEqual(self.auth.session_expiry("1767225600.abc.def"), 0)  # the old cookie format
+        self.assertEqual(self.auth.session_expiry(""), 0)
+
+    def test_signing_in_replaces_the_session_of_the_cookie_it_came_with(self):
+        old, other = self.auth.new_session(), self.auth.new_session()
+        token, wait = self.auth.login("192.0.2.1", PASSWORD, old)
+        self.assertEqual(wait, 0)
+        self.assertEqual(set(self.saved()["sessions"]), {web._token_key(t) for t in (other, token)})
+        self.assertEqual(self.auth.session_expiry(old), 0)
+        # A wrong password ends nothing.
+        self.assertEqual(self.auth.login("192.0.2.1", "wrong password", other), (None, 0))
+        self.assertGreater(self.auth.session_expiry(other), 0)
+
+    def test_a_web_json_that_cant_be_read_is_left_alone(self):
+        tokens = [self.auth.new_session(), self.auth.new_session()]
+        good = self.path.read_text()
+        broken = good + ","  # as from a hand edit; a size of its own, so cached copies are read again
+        self.path.write_text(broken)
+        for change in (self.auth.end_all_sessions, lambda: self.auth.end_session(tokens[0]),
+                       lambda: self.auth.renew(tokens[0]), self.auth.new_session):
+            with self.assertRaisesRegex(web.CrosstalkError, "web.json can't be read"):
+                change()
+        self.assertEqual(self.auth.session(tokens[0]), (0, True))  # meanwhile nobody is let in
+        r = self.cli("web", "--sign-out-all")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("web.json can't be read; fix it or run crosstalk web --set-password", r.stderr)
+        self.assertEqual(self.path.read_text(), broken)
+        # Mended by hand, it has the same sessions as before.
+        self.path.write_text(good)
+        self.assertTrue(all(self.auth.session_expiry(t) > 0 for t in tokens))
+        # Whether a session is there and whether the file can be read come from one reading, so a mend that lands
+        # between the two can't make the server answer "sign in first", which open pages take for a sign-out.
+        self.path.write_text(broken)
+        read = web.read_json
+
+        def read_then_mend(path, default):
+            data = read(path, default)
+            self.path.write_text(good)
+            return data
+        with mock.patch.object(web, "read_json", read_then_mend):
+            self.assertEqual(self.auth.session(tokens[0]), (0, True))
+        self.assertGreater(self.auth.session(tokens[0])[0], 0)
+        # Broken while a right password is checked, the sign-in fails without counting as a wrong one.
+        check = web.check_password
+
+        def check_then_break(password, rec):
+            ok = check(password, rec)
+            self.path.write_text(broken)
+            return ok
+
+        for _ in range(web.LOGIN_ATTEMPTS):
+            self.path.write_text(good)
+            with mock.patch.object(web, "check_password", check_then_break):
+                with self.assertRaisesRegex(web.CrosstalkError, "web.json can't be read"):
+                    self.auth.login("192.0.2.1", PASSWORD)
+        self.path.write_text(good)
+        self.assertIsNotNone(self.auth.login("192.0.2.1", PASSWORD)[0])
+        # A new password replaces a file that can't be read, so it still gets you out.
+        self.path.write_text(broken)
+        web.set_password(self.store, "a new password")
+        self.assertEqual(self.saved()["sessions"], {})
+        self.assertIsNotNone(self.auth.login("192.0.2.1", "a new password")[0])
 
 
 if __name__ == "__main__":

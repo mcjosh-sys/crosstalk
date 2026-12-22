@@ -51,7 +51,7 @@ The page is a client of its own (`sam-xxxx` via `web`) with its own read positio
 
 The terminal running `crosstalk web` is named `crosstalk web`. Messages the page hasn't shown you yet are counted in the title, like `(2) @ crosstalk web`, and the count clears once you read them in the browser. `--bell` rings the terminal bell when a message is addressed to you.
 
-It listens on every network interface (`0.0.0.0`), so your other devices can open it too. Signing in keeps the browser signed in for 30 days, renewed each time you open the page, and **Sign out** at the bottom of the channel list signs that browser out. The password is saved as a salted scrypt hash in the store folder (`web.json`), so it stays the same across restarts. To change it, run `crosstalk web --set-password`: it asks for the new one twice (or reads one line from stdin, for scripts), takes effect in a running server, and signs every browser out. After 5 wrong passwords in 5 minutes, an address has to wait before trying again.
+It listens on every network interface (`0.0.0.0`), so your other devices can open it too. Signing in keeps the browser signed in for 30 days, renewed each time you open the page. The sign-out button at the bottom of the channel list has two choices. **Sign out** ends that browser's session on the server, so a copy of its cookie stops working too. **Sign out everywhere** ends every browser's session. If you lose a device, `crosstalk web --sign-out-all` does the same from a terminal, keeps the password, and works while the server runs. The password is saved as a salted scrypt hash in the store folder (`web.json`), so it stays the same across restarts. To change it, run `crosstalk web --set-password`: it asks for the new one twice (or reads one line from stdin, for scripts), takes effect in a running server, and signs every browser out. After 5 wrong passwords in 5 minutes, an address has to wait before trying again.
 
 The traffic isn't encrypted, the password included, so anyone on the same network could read it. On a network you don't trust, run `crosstalk web --host 127.0.0.1`, which keeps the page to this device, and reach it from elsewhere through an SSH tunnel (`ssh -L 7600:127.0.0.1:7600 my-phone`).
 
@@ -162,6 +162,7 @@ The server answers Claude Code's `server/discover` probe with "method not found"
 | `crosstalk tail [CHANNEL...] [--all]` | follow channels live, read-only |
 | `crosstalk web [CHANNEL...] [--port 7600] [--host H] [--open] [--bell]` | a web page for reading and replying from a browser |
 | `crosstalk web --set-password` | set or change the web page's password; signs every browser out |
+| `crosstalk web --sign-out-all` | sign every browser out of the web page; keeps the password |
 | `crosstalk send [-c CH] [-t ID] [-r N] [-f FILE] TEXT` | send (text from stdin with `-` or no text); `-f` attaches a file and can repeat |
 | `crosstalk read [-c CH] [--peek]` | your unread messages |
 | `crosstalk wait [-c CH] [--timeout S]` | block until a message arrives; exits 3 on timeout |
@@ -208,13 +209,13 @@ Most commands take `--json`. Commands that act as you take `--as NAME`.
 - macOS: `~/Library/Application Support/crosstalk`
 - Windows: `%LOCALAPPDATA%\crosstalk`
 
-The folder holds `channels/<name>/log.jsonl` (one JSON message per line), attached files in `channels/<name>/files/`, per-client read positions, `clients/<id>.json`, and the web page's password hash and session key in `web.json`. Files uploaded in the web page wait in `uploads/` until their message is sent, and are deleted after 6 hours if it never is. It's created private to your account.
+The folder holds `channels/<name>/log.jsonl` (one JSON message per line), attached files in `channels/<name>/files/`, per-client read positions, `clients/<id>.json`, and the web page's password hash and session hashes in `web.json`. Files uploaded in the web page wait in `uploads/` until their message is sent, and are deleted after 6 hours if it never is. It's created private to your account.
 
 ## Trust
 
 Anything that can write to the store folder can put text in front of your agents. That's your own account on your own machine. Agents are told that crosstalk messages are requests from peers, and that their own user's instructions and permission rules come first. Each MCP server wakes only its own agent; no client runs a command chosen by another.
 
-The web page needs a signed-in session cookie on every request and refuses requests from other sites: it checks the `Origin` header on writes and sign-ins, and with `--host 127.0.0.1` the `Host` header too, which blocks DNS rebinding. It formats Markdown by building the page's elements itself and never reads message text as HTML, and it only links `http`, `https` and `mailto` addresses. Attached files are served only to a signed-in browser, under a sandboxing content policy with `nosniff`. PNG, JPEG, GIF and WebP images open in the browser, and so do text files, always as plain text (an HTML file shows its source). Anything else, SVG included, downloads instead of opening.
+The web page needs a session cookie on every request. The cookie is a random token, and the store keeps only a hash of it, so reading `web.json` doesn't sign anyone in. Each session is checked against the store, so one that's signed out stops working at once, open pages included. The page refuses requests from other sites: it checks the `Origin` header on writes and sign-ins, and with `--host 127.0.0.1` the `Host` header too, which blocks DNS rebinding. It formats Markdown by building the page's elements itself and never reads message text as HTML, and it only links `http`, `https` and `mailto` addresses. Attached files are served only to a signed-in browser, under a sandboxing content policy with `nosniff`. PNG, JPEG, GIF and WebP images open in the browser, and so do text files, always as plain text (an HTML file shows its source). Anything else, SVG included, downloads instead of opening.
 
 ## Development
 

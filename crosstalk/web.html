@@ -909,7 +909,7 @@ function lockOut() {
   const box = el("div", "locked");
   const logo = document.querySelector(".side-head .logo").cloneNode(true);
   box.append(logo, el("h2", null, "You're signed out"),
-    el("p", null, "The sign-in ran out, or the password was changed with crosstalk web --set-password."));
+    el("p", null, "The sign-in ran out, or it was ended from another browser or a terminal."));
   const again = el("a", "btn primary", "Sign in again");
   again.href = "/";
   box.append(again);
@@ -2549,6 +2549,26 @@ function channelMenu() {
   ];
 }
 
+async function signOut(everywhere) {
+  if (everywhere) {
+    const ok = await dialog({ title: "Sign out everywhere?", body: "Every browser signed in to this page has to sign in again, this one included. The password stays the same.", ok: "Sign out everywhere", danger: true });
+    if (!ok) return;
+  }
+  try {
+    await api("/api/logout", everywhere ? { everywhere: true } : {});
+  } catch (e) {
+    // Signed out already if the server said so; otherwise this browser is still signed in.
+    if (!S.locked) { toast("Couldn't sign out: " + e.message, "bad"); return; }
+  }
+  location.replace("/");
+}
+function signOutMenu() {
+  return [
+    { icon: "logout", label: "Sign out", run: () => signOut(false) },
+    { icon: "logout", label: "Sign out everywhere", danger: true, run: () => signOut(true) },
+  ];
+}
+
 // ---- overlays: drawers, menu, dialog, palette ------------------------------
 
 function setSide(open) { $("app").classList.toggle("side-open", open); updateScrim(); }
@@ -2858,10 +2878,7 @@ function wire() {
   $("scrim").addEventListener("click", closeDrawers);
   $("themeBtn").addEventListener("click", cycleTheme);
   $("notifyBtn").addEventListener("click", toggleNotify);
-  $("signOutBtn").addEventListener("click", async () => {
-    try { await api("/api/logout", {}); } catch (e) { /* signed out already */ }
-    location.replace("/");
-  });
+  $("signOutBtn").addEventListener("click", (e) => { e.stopPropagation(); openMenu(signOutMenu(), $("signOutBtn")); });
   $("palInput").addEventListener("input", () => { renderPalette(); queueSearch(); });
   $("palInput").addEventListener("keydown", (e) => {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {

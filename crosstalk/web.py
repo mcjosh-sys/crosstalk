@@ -3,9 +3,9 @@
 It uses only the standard library. By default it listens on every network interface
 (0.0.0.0), so other devices on the network can open it too; `--host 127.0.0.1` keeps it
 to this device. The page asks for a password, set with `crosstalk web --set-password`
-and kept as a salted hash in the store; signing in gives the browser a signed session
-cookie that every request needs. New messages stream to the page over server-sent
-events.
+and kept as a salted hash in the store; signing in gives the browser a session cookie
+that every request needs. The store keeps only a hash of each cookie, so signing out
+ends a session for good. New messages stream to the page over server-sent events.
 
 The page is its own client (via "web") with its own read positions. It counts as
 online while a browser has it open. In the terminal it runs in, the title counts the
@@ -15,6 +15,7 @@ messages the page hasn't shown as read yet, like `crosstalk chat` does.
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import hmac
 import html
@@ -40,7 +41,7 @@ from .files import MAX_FILES, TEXT_EXTS, describe, display_name, extension, huma
 from .identity import detect, hostname, project_dir
 from .store import HEARTBEAT_SECONDS, Store, Tailer, is_addressed_to, next_streak
 from .term import WEB_TITLE, TerminalTitle, counted
-from .util import CrosstalkError, check_name, now_iso, read_json, slug, tilde, write_json_atomic
+from .util import CrosstalkError, FileLock, check_name, now_iso, read_json, slug, tilde, write_json_atomic
 from .wake import loop_limit
 
 DEFAULT_PORT = 7600
@@ -61,6 +62,8 @@ LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
 MIN_PASSWORD = 8
 MAX_LOGIN_REQUEST = 4096
 SESSION_SECONDS = 30 * 24 * 3600  # a sign-in lasts this long, renewed while the page is used
+MAX_SESSIONS = 50  # sign-ins kept at once; past that, the ones that run out soonest end
+UNREADABLE = "web.json can't be read; fix it or run crosstalk web --set-password"
 LOGIN_ATTEMPTS = 5  # wrong passwords allowed from one address...
 LOGIN_WINDOW = 300  # ...in this many seconds
 SCRYPT_MAXMEM = 64 * 1024 * 1024
@@ -89,6 +92,24 @@ def _b64(data: bytes) -> str:
 
 def _unb64(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _token_key(token: str) -> str:
+    """How web.json names a session: a hash of its cookie value, so the file alone can't sign anyone in."""
+    return _b64(hashlib.sha256(token.encode("utf-8", "replace")).digest())
+
+
+def _live_sessions(sessions, now: int) -> dict:
+    """The sessions that haven't run out, at most MAX_SESSIONS of them; past that, the
+    ones that run out soonest go."""
+    if not isinstance(sessions, dict):
+        return {}
+    live = {k: v for k, v in sessions.items()
+            if isinstance(v, dict) and isinstance(v.get("expires"), (int, float)) and v["expires"] > now}
+    if len(live) > MAX_SESSIONS:
+        keep = set(sorted(live, key=lambda k: live[k]["expires"], reverse=True)[:MAX_SESSIONS])
+        live = {k: v for k, v in live.items() if k in keep}
+    return live
 
 
 def _derive(password: str, rec: dict, salt: bytes, size: int) -> bytes:
@@ -126,12 +147,14 @@ def web_file(store: Store) -> Path:
 
 
 def set_password(store: Store, password: str) -> None:
-    """Save the page's password. A new key for signing session cookies goes with it, so
-    browsers signed in before have to sign in again."""
-    if len(unicodedata.normalize("NFC", password)) < MIN_PASSWORD:
-        raise CrosstalkError(f"the password needs at least {MIN_PASSWORD} characters")
-    write_json_atomic(web_file(store), {"password": hash_password(password),
-                                        "secret": secrets.token_urlsafe(32)})
+    """Save the page's password. Every session ends with the old one, so browsers signed
+    in before have to sign in again."""
+    WebAuth(web_file(store)).set_password(password)
+
+
+def sign_out_all(store: Store) -> int:
+    """End every browser's session and keep the password. Returns how many there were."""
+    return WebAuth(web_file(store)).end_all_sessions()
 
 
 def ask_password(first: bool = False) -> str:
@@ -157,73 +180,167 @@ def ask_password(first: bool = False) -> str:
 
 
 class WebAuth:
-    """The page's password and session key, from web.json in the store.
+    """The page's password and sessions, from web.json in the store.
 
-    The file is read again when it changes, so `crosstalk web --set-password` takes
-    effect in a running server and signs every browser out. Session cookies carry their
-    expiry and an HMAC of it, so they survive restarts without a session list.
+    A session cookie is a random token. web.json keeps only a hash of it, with when the
+    session started and when it runs out, so sessions survive restarts and signing out
+    ends one for good. Every change reads the file afresh and writes it back under
+    .web.lock, so `crosstalk web --set-password` and `--sign-out-all` work while a server
+    runs. Checks use a copy that's read again whenever the file changes.
     """
 
     def __init__(self, path: Path):
         self.path = path
+        self.lock_path = path.with_name(".web.lock")
         self.lock = threading.Lock()
         self._stamp = None
         self._data: dict = {}
+        self._unreadable = False
         self._failures: dict = {}  # address -> times of recent wrong passwords
 
-    def _current(self) -> dict:
+    def _stat(self):
         try:
             st = self.path.stat()
-            stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
         except OSError:
-            stamp = None
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+    def _snapshot(self) -> tuple:
+        """web.json's contents ({} if it isn't there or can't be read) and whether it's there
+        but can't be read, both from the same reading of it."""
+        stamp = self._stat()
         with self.lock:
             if stamp != self._stamp:
-                data = read_json(self.path, {}) if stamp else {}
+                data = read_json(self.path, None) if stamp else {}
+                self._unreadable = not isinstance(data, dict) and self.path.exists()
                 self._data = data if isinstance(data, dict) else {}
                 self._stamp = stamp
-            return self._data
+            return self._data, self._unreadable
 
-    def _secret(self) -> bytes | None:
-        data = self._current()
-        secret = data.get("secret")
-        if isinstance(data.get("password"), dict) and isinstance(secret, str) and len(secret) >= 32:
-            return secret.encode("utf-8")
-        return None
+    def _current(self) -> dict:
+        return self._snapshot()[0]
+
+    @property
+    def unreadable(self) -> bool:
+        """Whether web.json is there but can't be read. Nobody is let in meanwhile, but
+        nothing has ended either: the sessions in it come back once it's mended."""
+        return self._snapshot()[1]
+
+    def _update(self, change, *, replace_unreadable: bool = False):
+        """Change web.json: read it afresh under its lock, let change(data, sessions, now)
+        edit it, and write it back if anything changed. sessions holds the ones that
+        haven't run out, and change edits that dict in place. Returns what change returned.
+
+        If web.json is there but can't be read, this raises CrosstalkError instead of
+        starting from nothing, so signing out can't report success while the sessions stay
+        in the file. replace_unreadable starts afresh anyway, for a new password."""
+        with FileLock(self.lock_path):
+            data = read_json(self.path, None)
+            if not isinstance(data, dict):
+                if self.path.exists() and not replace_unreadable:
+                    raise CrosstalkError(UNREADABLE)
+                data = {}
+            before = copy.deepcopy(data)
+            data.pop("secret", None)  # signed the cookies before sessions were stored
+            now = int(time.time())
+            sessions = _live_sessions(data.get("sessions"), now)
+            result = change(data, sessions, now)
+            if isinstance(data.get("password"), dict):
+                data["sessions"] = _live_sessions(sessions, now)
+            else:
+                data.pop("sessions", None)  # nobody can be signed in without a password
+            if data != before:
+                write_json_atomic(self.path, data)
+                # Still under the file lock, so no other write can come in between.
+                with self.lock:
+                    self._data, self._stamp, self._unreadable = data, self._stat(), False
+        return result
 
     @property
     def ready(self) -> bool:
         """Whether a password is set."""
-        return self._secret() is not None
+        return isinstance(self._current().get("password"), dict)
 
-    @staticmethod
-    def _sign(secret: bytes, body: str) -> str:
-        return _b64(hmac.new(secret, body.encode("utf-8"), hashlib.sha256).digest())
+    def set_password(self, password: str) -> None:
+        """Save a new password and end every session."""
+        if len(unicodedata.normalize("NFC", password)) < MIN_PASSWORD:
+            raise CrosstalkError(f"the password needs at least {MIN_PASSWORD} characters")
+        rec = hash_password(password)  # slow, so before taking the lock
 
-    def new_session(self, seconds: int = SESSION_SECONDS) -> str:
-        secret = self._secret()
-        if secret is None:
-            raise CrosstalkError("no password is set")
-        body = f"{int(time.time()) + seconds}.{secrets.token_urlsafe(9)}"
-        return body + "." + self._sign(secret, body)
+        def save(data, sessions, now):
+            data["password"] = rec
+            sessions.clear()
+        self._update(save, replace_unreadable=True)  # so a new password also mends a broken web.json
 
-    def session_expiry(self, value: str) -> float:
-        """When a session cookie runs out, or 0 if it isn't valid now."""
-        secret = self._secret()
-        body, _, mac = (value or "").rpartition(".")
-        if secret is None or not body:
-            return 0
-        if not hmac.compare_digest(mac.encode("utf-8", "replace"), self._sign(secret, body).encode("utf-8")):
-            return 0
-        try:
-            expires = int(body.split(".", 1)[0])
-        except ValueError:
-            return 0
-        return expires if expires > time.time() else 0
+    def new_session(self, seconds: int = SESSION_SECONDS, *, checked: dict | None = None,
+                    replaces: str = "") -> str | None:
+        """Start a session that lasts this long and return its cookie value.
 
-    def login(self, addr: str, password: str) -> tuple:
+        checked is the password record a sign-in was checked against: the session starts
+        only if that's still the password, so a sign-in can't outlast a password changed
+        meanwhile. If it isn't, this returns None. replaces is the cookie value the sign-in
+        came with: its session ends in the same write, so a browser that signs in again
+        leaves no older session behind for a copied cookie to use."""
+        token = secrets.token_urlsafe(32)
+
+        def add(data, sessions, now):
+            rec = data.get("password")
+            if checked is not None and rec != checked:
+                return False
+            if not isinstance(rec, dict):
+                raise CrosstalkError("no password is set")
+            if replaces:
+                sessions.pop(_token_key(replaces), None)
+            sessions[_token_key(token)] = {"created": now, "expires": now + seconds}
+            return True
+        return token if self._update(add) else None
+
+    def session_expiry(self, token: str) -> float:
+        """When the session a cookie value belongs to runs out, or 0 if it has none now."""
+        return self.session(token)[0]
+
+    def session(self, token: str) -> tuple:
+        """(session_expiry(token), unreadable), from the same reading of web.json. Asked one
+        after the other, a file mended in between would make a session that's there look
+        ended."""
+        data, unreadable = self._snapshot()
+        sessions = data.get("sessions")
+        if not token or not isinstance(data.get("password"), dict) or not isinstance(sessions, dict):
+            return 0, unreadable
+        rec = sessions.get(_token_key(token))
+        expires = rec.get("expires") if isinstance(rec, dict) else None
+        return (expires if isinstance(expires, (int, float)) and expires > time.time() else 0), unreadable
+
+    def renew(self, token: str, seconds: int = SESSION_SECONDS) -> float:
+        """Push a session's end out to this long from now. Returns when it now runs out, or
+        0 if it has ended."""
+        key = _token_key(token or "")
+
+        def extend(data, sessions, now):
+            if not token or key not in sessions or not isinstance(data.get("password"), dict):
+                return 0
+            sessions[key] = dict(sessions[key], expires=now + seconds)
+            return now + seconds
+        return self._update(extend)
+
+    def end_session(self, token: str) -> bool:
+        """End one session. Returns whether it was there."""
+        key = _token_key(token or "")
+        return self._update(lambda data, sessions, now: sessions.pop(key, None) is not None)
+
+    def end_all_sessions(self) -> int:
+        """End every session, keeping the password. Returns how many there were."""
+        def end(data, sessions, now):
+            count = len(sessions)
+            sessions.clear()
+            return count
+        return self._update(end)
+
+    def login(self, addr: str, password: str, replaces: str = "") -> tuple:
         """Check a password sent from addr. Returns a new session cookie value or None,
-        and how many seconds addr must wait after too many wrong passwords."""
+        and how many seconds addr must wait after too many wrong passwords. replaces is the
+        cookie value the request came with, whose session a sign-in ends. Raises OSError
+        or CrosstalkError if the password is right but web.json can't be saved or read."""
         now = time.monotonic()
         with self.lock:
             for a in [a for a, ts in self._failures.items() if now - ts[-1] >= LOGIN_WINDOW]:
@@ -235,10 +352,18 @@ class WebAuth:
             # Count it as wrong until it checks out, so parallel guesses can't get more tries.
             self._failures[addr] = recent + [now]
         rec = self._current().get("password")
-        if self.ready and check_password(password, rec):
+        if isinstance(rec, dict) and check_password(password, rec):
+            try:
+                token = self.new_session(checked=rec, replaces=replaces)
+            except (OSError, CrosstalkError):
+                with self.lock:  # the password was right, so it doesn't count against addr
+                    self._failures.pop(addr, None)
+                raise
+            if token is None:
+                return None, 0  # the password changed while this one was being checked
             with self.lock:
                 self._failures.pop(addr, None)
-            return self.new_session(), 0
+            return token, 0
         return None, 0
 
 
@@ -650,12 +775,18 @@ def make_handler(app: WebApp, *, loopback: bool):
             morsel = jar.get(self.cookie_name)
             return morsel.value if morsel else ""
 
-        def _session(self) -> float:
-            """When this request's session runs out, or 0 if it isn't signed in."""
-            return app.auth.session_expiry(self._session_cookie())
-
-        def _authed(self) -> bool:
-            return self._session() > 0
+        def _signed_in(self) -> bool:
+            """Whether this request has a session; if not, it's refused. While web.json can't be read, nobody is
+            let in but nothing has ended either, so the refusal says that instead of 401, which open pages take
+            for a sign-out; they keep trying to reconnect, and carry on once the file is mended."""
+            expires, unreadable = app.auth.session(self._session_cookie())
+            if expires:
+                return True
+            if unreadable:
+                self._fail(503, UNREADABLE)
+            else:
+                self._fail(401, "sign in first")
+            return False
 
         @property
         def cookie_name(self) -> str:
@@ -723,19 +854,13 @@ def make_handler(app: WebApp, *, loopback: bool):
             url = urlsplit(self.path)
             query = parse_qs(url.query)
             if url.path == "/":
-                expires = self._session()
-                if not expires:
-                    return self._login_page()
-                if expires - time.time() < SESSION_SECONDS / 2:
-                    # Used regularly, a sign-in doesn't run out.
-                    return self._page({"Set-Cookie": self._cookie(app.auth.new_session())})
-                return self._page()
+                return self._root()
             if url.path == "/login":
                 return self._send(303, b"", "text/plain", {"Location": "/"})
             if not url.path.startswith("/api/"):
                 return self._fail(404, "not found")
-            if not self._authed():
-                return self._fail(401, "sign in first")
+            if not self._signed_in():
+                return
             try:
                 if url.path == "/api/state":
                     return self._json(200, app.state())
@@ -756,8 +881,8 @@ def make_handler(app: WebApp, *, loopback: bool):
                 return self._fail(403, "unexpected Host header")
             if urlsplit(self.path).path == "/login":
                 return self._login()
-            if not self._authed():
-                return self._fail(401, "sign in first")
+            if not self._signed_in():
+                return
             if not self._same_origin():
                 return self._fail(403, "cross-site request")
             if urlsplit(self.path).path == "/api/upload":
@@ -790,6 +915,27 @@ def make_handler(app: WebApp, *, loopback: bool):
             except CrosstalkError as e:
                 return self._fail(400, str(e))
 
+        def _root(self) -> None:
+            """The page, or the sign-in form for a browser that isn't signed in."""
+            token = self._session_cookie()
+            expires, unreadable = app.auth.session(token)
+            if not expires:
+                if unreadable:
+                    return self._login_page(503, UNREADABLE + ".")
+                return self._login_page()
+            if expires - time.time() >= SESSION_SECONDS / 2:
+                return self._page()
+            # Used regularly, a sign-in doesn't run out. The same session goes on, so no
+            # older copy of the cookie can outlast signing out.
+            try:
+                expires = app.auth.renew(token)
+            except (OSError, CrosstalkError) as e:
+                print(f"crosstalk web: couldn't renew a sign-in: {e}", file=sys.stderr)
+                return self._page()
+            if not expires:
+                return self._login_page()  # signed out in the meantime
+            return self._page({"Set-Cookie": self._cookie(token, int(expires - time.time()))})
+
         def _login(self) -> None:
             """The sign-in form's POST: a password, form-encoded."""
             if not self._same_origin():
@@ -807,10 +953,20 @@ def make_handler(app: WebApp, *, loopback: bool):
                 form = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
             except UnicodeDecodeError:
                 return self._fail(400, "bad form")
+            if app.auth.unreadable:
+                return self._login_page(503, UNREADABLE + ".")
             if not app.auth.ready:
                 return self._login_page(503, "No password is set. Run crosstalk web --set-password.")
             password = (form.get("password") or [""])[0]
-            session, wait = app.auth.login(self.client_address[0], password)
+            try:
+                # Signing in ends the session of the cookie this browser still had, if any.
+                session, wait = app.auth.login(self.client_address[0], password, self._session_cookie())
+            except CrosstalkError as e:
+                print(f"crosstalk web: couldn't save a sign-in: {e}", file=sys.stderr)
+                return self._login_page(503, f"Couldn't save the sign-in: {e}.")
+            except OSError as e:
+                print(f"crosstalk web: couldn't save a sign-in: {e}", file=sys.stderr)
+                return self._login_page(503, f"Couldn't save the sign-in: {e.strerror or e}.")
             if wait:
                 minutes = (wait + 59) // 60
                 return self._login_page(429, f"Too many wrong passwords. Try again in {minutes} "
@@ -978,7 +1134,23 @@ def make_handler(app: WebApp, *, loopback: bool):
             self._json(200, app.state())
 
         def _post_logout(self, data: dict) -> None:
-            self._json(200, {"signed_out": True}, {"Set-Cookie": self._cookie("", max_age=0)})
+            """End this browser's session, or with "everywhere", every session."""
+            everywhere = data.get("everywhere") is True
+            try:
+                if everywhere:
+                    app.auth.end_all_sessions()
+                else:
+                    app.auth.end_session(self._session_cookie())
+            except CrosstalkError as e:
+                # web.json is there but can't be read, so nothing was ended.
+                print(f"crosstalk web: couldn't sign out: {e}", file=sys.stderr)
+                return self._fail(503, str(e))
+            except OSError as e:
+                # Nothing was ended, so the browser keeps its cookie.
+                print(f"crosstalk web: couldn't sign out: {e}", file=sys.stderr)
+                return self._fail(503, f"web.json couldn't be saved ({e.strerror or e})")
+            self._json(200, {"signed_out": True, "everywhere": everywhere},
+                       {"Set-Cookie": self._cookie("", max_age=0)})
 
         # ---- live updates ---------------------------------------------------
 
@@ -1007,7 +1179,7 @@ def make_handler(app: WebApp, *, loopback: bool):
                 last_state = time.monotonic()
                 while not app.stop.wait(POLL_SECONDS):
                     if not app.auth.session_expiry(session):
-                        break  # signed out by a new password, or ran out; the page finds out on reconnecting
+                        break  # signed out, or ran out; the page finds out on reconnecting
                     app.scan_channels()
                     chans = app.current()
                     for ch in chans:
@@ -1060,6 +1232,9 @@ def open_url(url: str) -> None:
 def serve_web(store: Store, channels: list, *, host: str = "0.0.0.0", port: int = DEFAULT_PORT,
               name: str | None = None, open_browser: bool = False, bell: bool = False) -> int:
     auth = WebAuth(web_file(store))
+    if auth.unreadable:
+        # Not a first run: asking for a new password would replace the file, password and sessions included.
+        raise CrosstalkError(UNREADABLE)
     if not auth.ready:
         if not sys.stdin.isatty():
             raise CrosstalkError("the web page needs a password first: run crosstalk web --set-password")
