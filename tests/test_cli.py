@@ -1,8 +1,13 @@
 import json
+import os
 import unittest
 from pathlib import Path
 
-from helpers import TempHome, png_bytes
+from helpers import ASK_TO_ALLOW, TempHome, png_bytes, symlink
+
+from crosstalk.identity import git_root
+from crosstalk.store import Store
+from crosstalk.util import tilde
 
 
 class CliTests(TempHome):
@@ -65,6 +70,125 @@ class CliTests(TempHome):
         r = self.cli("send", "-c", "proj", "see", "--file", str(Path(self.home, "nope.png")), **sam)
         self.assertEqual(r.returncode, 2)
         self.assertIn("no file at", r.stderr)
+
+    def test_agents_send_files_only_from_allowed_places(self):
+        work = self.workdir("project/.git", "tmp", "outside")
+        (work / "tmp" / "run.log").write_text("log\n")
+        secret = work / "outside" / "id_ed25519"
+        secret.write_text("secret\n")
+        # Its own temp folder, so the test's, which holds everything here, isn't allowed.
+        where = dict(CLAUDE_PROJECT_DIR=str(work / "project"), TMPDIR=str(work / "tmp"))
+        bot = dict(CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent", **where)
+        r = self.cli("send", "-c", "proj", "see", "-f", str(secret), **bot)
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stderr, f"crosstalk: can't attach {tilde(str(secret))}: agents can attach files from this "
+                                   f"project ({tilde(str(work / 'project'))}), the temp folder "
+                                   f"({tilde(str(work / 'tmp'))}) and crosstalk's own attachments. {ASK_TO_ALLOW}\n")
+        # A relative path is taken from the current folder, not the project.
+        r = self.cli("send", "-c", "proj", "-f", "run.log", cwd=str(work / "tmp"), **bot)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("attached run.log", r.stdout)
+        # People attach what they like.
+        r = self.cli("send", "-c", "proj", "-f", str(secret), CROSSTALK_ID="sam-aaaa", CROSSTALK_ROLE="user", **where)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("attached id_ed25519", r.stdout)
+
+    def test_agents_send_files_through_links_only_within_the_allowed_places(self):
+        work = self.workdir("project/.git", "tmp", "outside")
+        (work / "outside" / "id_ed25519").write_text("secret\n")
+        bot = dict(CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent", CLAUDE_PROJECT_DIR=str(work / "project"),
+                   TMPDIR=str(work / "tmp"))
+        symlink(work / "outside" / "id_ed25519", work / "project" / "key.txt")
+        r = self.cli("send", "-c", "proj", "-f", "key.txt", cwd=str(work / "project"), **bot)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("it leads elsewhere through a link", r.stderr)
+        # A link to an allowed file attaches that file, under the link's name.
+        (work / "project" / "real.png").write_bytes(png_bytes(30, 20))
+        symlink(work / "project" / "real.png", work / "tmp" / "shot.png")
+        r = self.cli("send", "-c", "proj", "-f", str(work / "tmp" / "shot.png"), **bot)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        a = Store(self.home).messages("proj")[-1]["attachments"][0]
+        self.assertEqual((a["name"], a["width"]), ("shot.png", 30))
+        self.assertEqual(Path(a["path"]).read_bytes(), png_bytes(30, 20))
+
+    def test_relative_attach_paths_are_ignored(self):
+        # They'd be taken from the current folder, which the agent picks: `.` would allow wherever it goes.
+        work = self.workdir("project/.git", "tmp", "outside")
+        (work / "outside" / "id_ed25519").write_text("secret\n")
+        bot = dict(CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent", CLAUDE_PROJECT_DIR=str(work / "project"),
+                   TMPDIR=str(work / "tmp"))
+        for value in (".", "./", os.pathsep.join(["keys", "."])):
+            r = self.cli("send", "-c", "proj", "-f", "id_ed25519", cwd=str(work / "outside"),
+                         CROSSTALK_ATTACH_PATHS=value, **bot)
+            self.assertEqual(r.returncode, 2, value)
+            self.assertNotIn("CROSSTALK_ATTACH_PATHS (", r.stderr)
+        self.assertEqual(Store(self.home).messages("proj"), [])
+
+    def test_a_project_outside_git(self):
+        work = self.workdir("plain/sub", "tmp")
+        if git_root(work) is not None:
+            self.skipTest("the test's temp folder is in a git repo")
+        plain = work / "plain"
+        (plain / "sub" / "notes.txt").write_text("notes\n")
+        bot = dict(CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent", TMPDIR=str(work / "tmp"))
+        # Named by CLAUDE_PROJECT_DIR, the folder is the project.
+        r = self.cli("send", "-c", "proj", "-f", "notes.txt", cwd=str(plain / "sub"), CLAUDE_PROJECT_DIR=str(plain),
+                     **bot)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("attached notes.txt", r.stdout)
+        # Only moved into, it isn't, and the refusal says why.
+        r = self.cli("send", "-c", "proj", "-f", "notes.txt", cwd=str(plain / "sub"), **bot)
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stderr, f"crosstalk: can't attach {tilde(str(plain / 'sub' / 'notes.txt'))}: agents can "
+                                   f"attach files from the temp folder ({tilde(str(work / 'tmp'))}) and crosstalk's "
+                                   f"own attachments. The current folder ({tilde(str(plain / 'sub'))}) isn't in a git "
+                                   "repo, so it isn't your project when you run crosstalk send. crosstalk's send tool "
+                                   f"can attach files from the project you were started in. {ASK_TO_ALLOW}\n")
+        self.assertEqual(len(Store(self.home).messages("proj")), 1)
+
+    def test_an_agent_moving_into_a_folder_doesnt_make_it_its_project(self):
+        work = self.workdir("home/.ssh", "home/Dev/app/.git", "tmp")
+        home = work / "home"
+        (home / ".ssh" / "id_ed25519").write_text("secret\n")
+        (home / "Dev" / "app" / "notes.txt").write_text("notes\n")
+        # No CLAUDE_PROJECT_DIR, as in Claude Code's Bash tool. With HOME here, a git repo above the test's
+        # folder is above the home folder too, so it doesn't count either.
+        bot = dict(CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent", TMPDIR=str(work / "tmp"), HOME=str(home),
+                   USERPROFILE=str(home))
+        r = self.cli("send", "-c", "proj", "-f", "id_ed25519", cwd=str(home / ".ssh"), **bot)
+        self.assertEqual(r.returncode, 2)
+        # The note is only for a folder outside any git repo; above the test's folder there may be one.
+        note = (f"The current folder (~{os.sep}.ssh) isn't in a git repo, so it isn't your project when you run "
+                "crosstalk send. crosstalk's send tool can attach files from the project you were started in. "
+                if git_root(work) is None else "")
+        self.assertEqual(r.stderr, f"crosstalk: can't attach ~{os.sep}.ssh{os.sep}id_ed25519: agents can attach "
+                                   f"files from the temp folder ({work / 'tmp'}) and crosstalk's own attachments. "
+                                   f"{note}{ASK_TO_ALLOW}\n")
+        # In a git repo, the repo is the project.
+        r = self.cli("send", "-c", "proj", "-f", "notes.txt", cwd=str(home / "Dev" / "app"), **bot)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("attached notes.txt", r.stdout)
+        self.assertEqual(len(Store(self.home).messages("proj")), 1)
+
+    def test_the_home_folder_by_another_name_is_still_the_home_folder(self):
+        # On Android, /data/user/0 is /data/data under another name, which isn't a link. The home folder here
+        # is a git repo (dotfiles), so moving into ~/.ssh by the other name would make the home folder the project.
+        work = self.workdir("home/.git", "home/.ssh", "tmp")
+        if not str(work).startswith("/data/data/") or not os.path.isdir("/data/user/0"):
+            self.skipTest("only Android has a second name for its app folders")
+        alias = Path("/data/user/0") / work.relative_to("/data/data")
+        if not os.path.samefile(alias, work):
+            self.skipTest("/data/user/0 isn't /data/data here")
+        home = work / "home"
+        (home / ".ssh" / "id_ed25519").write_text("secret\n")
+        bot = dict(CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent", TMPDIR=str(work / "tmp"), HOME=str(home),
+                   USERPROFILE=str(home))
+        for where in (home, alias / "home"):
+            r = self.cli("send", "-c", "proj", "-f", "id_ed25519", cwd=str(where / ".ssh"), **bot)
+            self.assertEqual(r.returncode, 2, r.stdout)
+            self.assertIn(f"agents can attach files from the temp folder ({work / 'tmp'}) and crosstalk's own "
+                          "attachments.", r.stderr)
+        self.assertEqual(Store(self.home).messages("proj"), [])
 
     def test_add_and_remove_agents(self):
         self.cli("join", "proj", CROSSTALK_ID="bot-bbbb", CROSSTALK_NAME="bot", CROSSTALK_ROLE="agent")
