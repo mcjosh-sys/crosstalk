@@ -373,11 +373,15 @@ class McpTests(TempHome):
         c = self.server(CROSSTALK_ID="agent-aaaa", CROSSTALK_WAKE_CMD=cmd)
         c.initialize(client="some-agent")
         self.cli("send", "-c", "proj", "--to", "agent-aaaa", "wake up", CROSSTALK_ID="bot-dddd", CROSSTALK_ROLE="agent")
-        deadline = time.time() + 10
-        while time.time() < deadline and not os.path.exists(out):
+        # The script makes the file before it has read its input, so wait for the text.
+        text, deadline = "", time.time() + 10
+        while time.time() < deadline and "wake up" not in text:
             time.sleep(0.2)
-        with open(out) as f:
-            text = f.read()
+            try:
+                with open(out) as f:
+                    text = f.read()
+            except FileNotFoundError:
+                pass
         self.assertTrue(text.startswith("agent-aaaa|crosstalk: 1 new message for agent-aaaa on #proj"), text)
         self.assertIn("wake up", text)
 
