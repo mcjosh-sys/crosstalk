@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         # The oldest Python crosstalk supports, and the newest release.
         python: ["3.9", "3.x"]
         # There's no Python 3.9 for newer Ubuntu releases than 24.04.
@@ -41,6 +41,31 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Run the tests
         # Dev mode reports unclosed files and sockets; -W error fails the run on any warning, deprecations included.
+        run: python -X dev -W error -m unittest discover -s tests -v
+
+  # macOS runners are scarce: of two jobs, one often waits so long that it's never given a runner. So one job runs
+  # the tests with each Python in turn.
+  test-macos:
+    name: Tests (macos-latest, Python 3.9 and 3.x)
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.9"
+      - name: Run the tests with Python 3.9
+        run: python -X dev -W error -m unittest discover -s tests -v
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: ${{ !cancelled() }}
+        with:
+          python-version: "3.x"
+      - name: Run the tests with the latest Python
+        # Even when the tests failed with 3.9, so both results show.
+        if: ${{ !cancelled() }}
         run: python -X dev -W error -m unittest discover -s tests -v
 
   package:

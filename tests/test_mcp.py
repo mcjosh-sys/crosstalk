@@ -399,11 +399,16 @@ class McpTests(TempHome):
         c.initialize(client="tbh")
         self.assertIn("pushed into this Muse session", c.call("whoami")[0])
         self.cli("send", "-c", "proj", "hello muse", CROSSTALK_ID="sam-cccc", CROSSTALK_ROLE="user")
-        deadline = time.time() + 10
-        while time.time() < deadline and not os.path.exists(log):
+        # The fake makes its log before it has read its input, so wait for the whole line.
+        line, deadline = "", time.time() + 10
+        while time.time() < deadline and not line.endswith("\n"):
             time.sleep(0.2)
-        with open(log) as f:
-            call = json.loads(f.readline())
+            try:
+                with open(log) as f:
+                    line = f.readline()
+            except FileNotFoundError:
+                pass
+        call = json.loads(line)
         self.assertEqual(call["argv"], ["session-message", "send", "--target", "sess-123", "--json"])
         self.assertIn("hello muse", call["stdin"])
         self.assertIn("Don't answer with `muse session-message`", call["stdin"])

@@ -76,18 +76,22 @@ class TempHome(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.home = self._tmp.name
-        self._saved = {k: os.environ.get(k) for k in IDENTITY_VARS}
+        self.addCleanup(self._restore, {k: os.environ.get(k) for k in IDENTITY_VARS})
+        # Cleanups run last first, so the store goes after the servers and clients a test started and stops with
+        # addCleanup. In tearDown it would go while they still run, and on Windows a folder that one of them writes
+        # to in the meantime can't be deleted.
+        self.addCleanup(self._tmp.cleanup)
         for k in IDENTITY_VARS:
             os.environ.pop(k, None)
         os.environ["CROSSTALK_HOME"] = self.home
 
-    def tearDown(self):
-        for k, v in self._saved.items():
+    @staticmethod
+    def _restore(saved):
+        for k, v in saved.items():
             if v is None:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-        self._tmp.cleanup()
 
     def cli(self, *args, input=None, cwd=ROOT, **env):
         env.setdefault("CROSSTALK_HOME", self.home)
