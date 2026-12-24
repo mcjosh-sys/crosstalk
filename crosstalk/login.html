@@ -57,7 +57,7 @@ input:focus-visible { outline: none; }
 </style>
 </head>
 <body>
-<form method="post" action="/login">
+<form method="post" action="{{ACTION}}">
   <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#5b54e8"/><path d="M8 11h12M8 16h16M8 21h9" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg>
   <h1>Sign in to crosstalk</h1>
   <p class="sub">Use the password chosen with <code>crosstalk web --set-password</code>.</p>
@@ -67,5 +67,16 @@ input:focus-visible { outline: none; }
   {{ERROR}}
   <button type="submit">Sign in</button>
 </form>
+<script nonce="{{NONCE}}">
+// The page is at an address with a random part, which this browser remembers once it has been
+// there, where only this page's own origin can read it. Here, on the page's address, that's
+// noted; anywhere else (/, say) a browser that knows where it is goes on there.
+try {
+  var here = {{HERE}}, known = localStorage.getItem("crosstalk.page");
+  if (here) localStorage.setItem("crosstalk.page", here);
+  else if (known && known !== location.pathname) location.replace(known);
+  else if (known) localStorage.removeItem("crosstalk.page");  // where it was isn't there any more
+} catch (e) { /* storage turned off */ }
+</script>
 </body>
 </html>

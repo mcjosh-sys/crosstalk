@@ -72,9 +72,10 @@ class WebServer:
             self.url = m.group(1)
             self.https = self.url.startswith("https:")
             parts = urlsplit(self.url)
-            self.host, self.port = parts.hostname, parts.port
+            self.host, self.port, self.base = parts.hostname, parts.port, parts.path
             self.ident = re.search(r"as (\S+),", lines.get(timeout=5)).group(1)
-            self.cookie_name = f"{'__Host-' if self.https else ''}crosstalk_{self.port}"
+            self.plain_cookie_name = f"crosstalk_session_{self.port}"
+            self.cookie_name = f"{'__Secure-' if self.https else ''}{self.plain_cookie_name}"
             self.session = self.login(PASSWORD) if sign_in else None
         except Exception as e:
             # Stop it, so it isn't left running, and show what it said.
@@ -92,7 +93,11 @@ class WebServer:
             return None
         return cookie.split(";")[0].split("=", 1)[1]
 
-    def request(self, method, path, body=None, headers=None, auth=True, form=None):
+    def request(self, method, path, body=None, headers=None, auth=True, form=None, root=False):
+        """A request for path under the page's own (its random part, /<key>/), or with root,
+        for path as it is."""
+        if not root and path.startswith("/"):
+            path = self.base + path[1:]
         h = {"Host": f"{self.host}:{self.port}"}
         if auth:
             h["Cookie"] = f"{self.cookie_name}={self.session}"
@@ -130,7 +135,7 @@ class WebServer:
 
     def events(self):
         conn = self.connection(timeout=15)
-        conn.request("GET", "/api/events", headers={"Host": f"{self.host}:{self.port}",
+        conn.request("GET", self.base + "api/events", headers={"Host": f"{self.host}:{self.port}",
                                                      "Cookie": f"{self.cookie_name}={self.session}"})
         r = conn.getresponse()
         assert r.status == 200, r.status
@@ -207,8 +212,9 @@ class WebTests(TempHome):
         self.assertIn(b"Wrong password", body)
         r, _ = w.request("POST", "/login", form={"password": PASSWORD}, auth=False)
         self.assertEqual(r.status, 303)
-        self.assertEqual(r.getheader("Location"), "/")
+        self.assertEqual(r.getheader("Location"), w.base)
         cookie = r.getheader("Set-Cookie")
+        self.assertIn(f"; Path={w.base};", cookie)
         self.assertIn("HttpOnly", cookie)
         self.assertIn("SameSite=Strict", cookie)
         r, body = w.request("GET", "/", auth=False, headers={"Cookie": cookie.split(";")[0]})
@@ -225,6 +231,53 @@ class WebTests(TempHome):
             saved = f.read()
         self.assertNotIn(PASSWORD, saved)
         self.assertIn(json.loads(saved)["password"]["scheme"], ("scrypt", "pbkdf2-sha256"))
+
+    def test_the_page_is_under_a_path_of_its_own(self):
+        # So its cookie goes to it alone, not to every other server on the same host name.
+        w = self.start()
+        key = w.base.strip("/")
+        self.assertRegex(w.base, r"^/[\w-]{22}/$")
+        self.assertEqual(w.url, f"http://127.0.0.1:{w.port}{w.base}")
+        # Outside it, nothing gives the path away without the password: / has the sign-in form, which signs in at
+        # /login; a browser that has been to the page goes on there by itself.
+        r, body = w.request("GET", "/", auth=False, root=True)
+        self.assertEqual(r.status, 200)
+        self.assertIn(b'<form method="post" action="/login">', body)
+        self.assertIn(b'var here = ""', body)
+        nonce = re.search(r"'nonce-([^']+)'", r.getheader("Content-Security-Policy")).group(1)
+        self.assertIn(f'<script nonce="{nonce}">'.encode(), body)
+        for method, path, form in (("GET", "/", None), ("GET", "/login", None), ("GET", "/elsewhere/", None),
+                                   ("GET", "/api/state", None), ("POST", "/api/send", None),
+                                   ("POST", "/login", {"password": "wrong one"})):
+            r, body = w.request(method, path, form=form, root=True)  # with the cookie, which isn't for there
+            self.assertNotIn(key, body.decode() + str(r.getheaders()), path)
+        r, _ = w.request("GET", "/api/state", root=True)
+        self.assertEqual(r.status, 401)  # a page from before this signs in again
+        r, body = w.request("GET", "/elsewhere/", root=True)
+        self.assertEqual(r.status, 404)
+        self.assertIn(b'type="password"', body)  # and it forgets where the page was, if it was there
+        # Signing in at / goes to the page, with a cookie for it alone.
+        r, _ = w.request("POST", "/login", form={"password": PASSWORD}, auth=False, root=True)
+        self.assertEqual((r.status, r.getheader("Location")), (303, w.base))
+        self.assertIn(f"; Path={w.base};", r.getheader("Set-Cookie"))
+        # Under it, the sign-in form signs in there and tells the browser where the page is.
+        r, body = w.request("GET", "/", auth=False)
+        self.assertIn(f'<form method="post" action="{w.base}login">'.encode(), body)
+        self.assertIn(f'var here = "{w.base}"'.encode(), body)
+        r, _ = w.request("GET", w.base[:-1] + "?x=1", root=True)
+        self.assertEqual((r.status, r.getheader("Location")), (308, w.base + "?x=1"))
+        # The cookies of before go, for every server on the host, and so do their sessions.
+        old = WebAuth(Path(self.home, "web.json")).new_session()
+        both = {"Cookie": f"{w.cookie_name}={w.session}; crosstalk_{w.port}={old}"}
+        r, _ = w.request("GET", "/api/state", headers=both)
+        self.assertEqual(r.status, 200)
+        self.assertEqual(r.msg.get_all("Set-Cookie"),
+                         [f"crosstalk_{w.port}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"])
+        self.assertEqual(w.status_with(old), 401)
+        # The address stays the same from one start to the next.
+        w.close()
+        again = self.start()
+        self.assertEqual(again.base, w.base)
 
     def test_sessions_run_out_and_renew(self):
         w = self.start()
@@ -431,16 +484,15 @@ class WebTests(TempHome):
         body = f"{int(time.time()) + 3600}.{secrets.token_urlsafe(9)}"
         mac = base64.urlsafe_b64encode(hmac.new(secret.encode(), body.encode(), hashlib.sha256).digest())
         old = body + "." + mac.decode().rstrip("=")
-        # Right after an upgrade, before anyone signs in, the key that signed it is still there.
+        # The key that signed it goes the first time web.json is written: here as the server starts, to keep the
+        # page's address.
         w = self.start(sign_in=False)
+        self.assertNotIn("secret", json.loads(path.read_text()))
         self.assertEqual(w.status_with(old), 401)
         r, body = w.request("GET", "/", auth=False, headers={"Cookie": f"{w.cookie_name}={old}"})
         self.assertIn(b'type="password"', body)
         self.assertIsNone(r.getheader("Set-Cookie"))
-        self.assertEqual(json.loads(path.read_text()).get("secret"), secret)
-        # The old key goes with the first sign-in.
         w.session = w.login(PASSWORD)
-        self.assertNotIn("secret", json.loads(path.read_text()))
         self.assertEqual(w.json("GET", "/api/state")[0], 200)
         self.assertEqual(w.status_with(old), 401)
 
@@ -634,7 +686,7 @@ class WebTests(TempHome):
     def upload(self, w, name, data, headers=None):
         h = {"Content-Type": "application/octet-stream", **(headers or {})}
         conn = http.client.HTTPConnection(w.host, w.port, timeout=10)
-        conn.request("POST", "/api/upload?" + urlencode({"name": name}), body=data,
+        conn.request("POST", w.base + "api/upload?" + urlencode({"name": name}), body=data,
                      headers={"Host": f"{w.host}:{w.port}", "Cookie": f"{w.cookie_name}={w.session}", **h})
         r = conn.getresponse()
         out = json.loads(r.read() or b"{}")
@@ -664,23 +716,23 @@ class WebTests(TempHome):
         self.assertEqual(status, 400)
         self.assertIn("attach it again", err["error"])
 
-        r, data = w.request("GET", files[0]["url"])
+        r, data = w.request("GET", files[0]["url"], root=True)
         self.assertEqual((r.status, data), (200, png_bytes(30, 20)))
         self.assertEqual(r.getheader("Content-Type"), "image/png")
         self.assertTrue(r.getheader("Content-Disposition").startswith("inline"))
         self.assertIn("sandbox", r.getheader("Content-Security-Policy"))
         self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
-        r, data = w.request("GET", files[1]["url"] + "?name=build.log")
+        r, data = w.request("GET", files[1]["url"] + "?name=build.log", root=True)
         self.assertEqual((r.getheader("Content-Type"), data), ("text/plain; charset=utf-8", b"line one\n"))
         self.assertIn("filename*=UTF-8''build.log", r.getheader("Content-Disposition"))
-        r, _ = w.request("GET", files[2]["url"])
+        r, _ = w.request("GET", files[2]["url"], root=True)
         self.assertTrue(r.getheader("Content-Disposition").startswith("attachment"))
-        r, _ = w.request("GET", files[0]["url"] + "?download=1")
+        r, _ = w.request("GET", files[0]["url"] + "?download=1", root=True)
         self.assertTrue(r.getheader("Content-Disposition").startswith("attachment"))
         for bad in ("/api/files/proj/..%2Fmeta.json", "/api/files/proj/log.jsonl", "/api/files/..%2Fproj/x",
                     "/api/files/proj/" + files[0]["file"] + "/x"):
             self.assertEqual(w.request("GET", bad)[0].status, 404, bad)
-        self.assertEqual(w.request("GET", files[0]["url"], auth=False)[0].status, 401)
+        self.assertEqual(w.request("GET", files[0]["url"], auth=False, root=True)[0].status, 401)
 
         # History, search and the agents' view all carry the files.
         msgs = w.json("GET", "/api/messages?channel=proj")[1]["messages"]
@@ -937,8 +989,8 @@ class HttpsTests(TempHome):
         # test_sessions_dont_carry_over_from_plain_http).
         r, _ = w.request("POST", "/login", form={"password": PASSWORD}, auth=False)
         self.assertEqual(r.status, 303)
-        self.assertRegex(r.getheader("Set-Cookie"), rf"^__Host-crosstalk_{w.port}=[\w-]+; Path=/; Max-Age=\d+; "
-                                                    "HttpOnly; SameSite=Strict; Secure$")
+        self.assertRegex(r.getheader("Set-Cookie"), rf"^__Secure-crosstalk_session_{w.port}=[\w-]+; Path={w.base}; "
+                                                    r"Max-Age=\d+; HttpOnly; SameSite=Strict; Secure$")
         r, body = w.request("GET", "/")
         self.assertEqual(r.status, 200)
         self.assertIsNone(r.getheader("Set-Cookie"))  # nothing to renew yet
@@ -1225,29 +1277,30 @@ class HttpsTests(TempHome):
         plain = w.session
         w.close()
         w = self.start()
-        for name in (w.cookie_name, f"crosstalk_{w.port}"):
+        for name in (w.cookie_name, w.plain_cookie_name):
             r, _ = w.request("GET", "/api/state", auth=False, headers={"Cookie": f"{name}={plain}"})
             self.assertEqual(r.status, 401, name)
         self.assertEqual(w.json("GET", "/api/state")[0], 200)  # its own sign-in works
         secure = w.session
         # Signing in and out over HTTPS ends the plain HTTP session the browser still has, too, and clears its
         # cookie, so it can't come back if the page goes back to plain HTTP.
-        both = {"Cookie": f"crosstalk_{w.port}={plain}; {w.cookie_name}={secure}"}
+        both = {"Cookie": f"{w.plain_cookie_name}={plain}; {w.cookie_name}={secure}"}
         r, _ = w.request("POST", "/login", form={"password": PASSWORD}, auth=False, headers=both)
         self.assertEqual(r.status, 303)
         cookies = r.msg.get_all("Set-Cookie")
         self.assertEqual(len(cookies), 2, cookies)
         self.assertTrue(cookies[0].startswith(f"{w.cookie_name}="))
-        self.assertEqual(cookies[1], f"crosstalk_{w.port}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")
+        self.assertEqual(cookies[1],
+                         f"{w.plain_cookie_name}=; Path={w.base}; Max-Age=0; HttpOnly; SameSite=Strict")
         sessions = json.loads(Path(self.home, "web.json").read_text())["sessions"]
         self.assertEqual(set(sessions), {web._token_key(cookies[0].split(";")[0].split("=", 1)[1])})
         w.session = cookies[0].split(";")[0].split("=", 1)[1]
         plain = web.WebAuth(Path(self.home, "web.json")).new_session()  # as if made over HTTP again
-        both = {"Cookie": f"crosstalk_{w.port}={plain}; {w.cookie_name}={w.session}"}
+        both = {"Cookie": f"{w.plain_cookie_name}={plain}; {w.cookie_name}={w.session}"}
         r, _ = w.request("POST", "/api/logout", {}, auth=False, headers=both)
         self.assertEqual(r.status, 200)
-        self.assertEqual(r.msg.get_all("Set-Cookie")[1], f"crosstalk_{w.port}=; Path=/; Max-Age=0; HttpOnly; "
-                                                         "SameSite=Strict")
+        self.assertEqual(r.msg.get_all("Set-Cookie")[1], f"{w.plain_cookie_name}=; Path={w.base}; Max-Age=0; "
+                                                         "HttpOnly; SameSite=Strict")
         self.assertEqual(json.loads(Path(self.home, "web.json").read_text())["sessions"], {})
         secure = web.WebAuth(Path(self.home, "web.json")).new_session(secure=True)
         w.close()
@@ -1263,7 +1316,7 @@ class HttpsTests(TempHome):
                                  key_name="ts.key")
         w = WebServer(self.home, "--tls-cert", cert, "--tls-key", key, local=False, sign_in=False)
         self.addCleanup(w.close)
-        self.assertEqual(w.url, f"https://my-pc.tail1234.ts.net:{w.port}/")
+        self.assertEqual(w.url, f"https://my-pc.tail1234.ts.net:{w.port}{w.base}")
         self.assertEqual(w.lines.get(timeout=5), "  The certificate is for my-pc.tail1234.ts.net.\n")
         tls = web.TLS(cert, key)
         self.assertTrue(tls.covers("MY-PC.tail1234.ts.net."))
@@ -1398,7 +1451,7 @@ class ConnectionLimitTests(TempHome):
         self.addCleanup(app.stop.set)  # ends the event streams, before the server stops
         host = {"Host": f"127.0.0.1:{address[1]}"}
         conn = http.client.HTTPConnection(*address, timeout=10)
-        conn.request("POST", "/login", body=urlencode({"password": PASSWORD}),
+        conn.request("POST", app.base + "login", body=urlencode({"password": PASSWORD}),
                      headers={**host, "Content-Type": "application/x-www-form-urlencoded"})
         r = conn.getresponse()
         r.read()
@@ -1407,12 +1460,12 @@ class ConnectionLimitTests(TempHome):
         with mock.patch.object(web, "MAX_STREAMS", 1):
             first = http.client.HTTPConnection(*address, timeout=10)
             self.addCleanup(first.close)
-            first.request("GET", "/api/events", headers=cookie)
+            first.request("GET", app.base + "api/events", headers=cookie)
             stream = first.getresponse()
             self.assertEqual(stream.status, 200)
             WebServer.next_event(stream, "hello")
             second = http.client.HTTPConnection(*address, timeout=10)
-            second.request("GET", "/api/events", headers=cookie)
+            second.request("GET", app.base + "api/events", headers=cookie)
             r = second.getresponse()
             self.assertEqual((r.status, json.loads(r.read())), (503, {"error": "1 pages are open already; close one"}))
             second.close()
