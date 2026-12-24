@@ -1293,5 +1293,133 @@ class HttpsTests(TempHome):
             cert, key, _ = tls_files(self.certs, names=names, ips=ips)
             self.assertEqual(web.TLS(cert, key).url_host(listening), shown, (names, ips, listening))
 
+
+def read_all(sock) -> bytes:
+    """Everything a socket gets until the other end closes it (or resets it)."""
+    data = b""
+    try:
+        while chunk := sock.recv(4096):
+            data += chunk
+    except ConnectionResetError:
+        pass
+    return data
+
+
+class ConnectionLimitTests(TempHome):
+    def serve(self, handler, tls=None):
+        """A _Server in this process, with this handler: its address."""
+        httpd = web._Server(("127.0.0.1", 0), handler)
+        httpd.tls, httpd.loopback = tls, True
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        thread.start()
+
+        def stop():
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(10)
+        self.addCleanup(stop)
+        return httpd.server_address
+
+    def slow_handler(self):
+        """A handler that answers once self.release is set."""
+        release = self.release = threading.Event()
+
+        class Slow(BaseHTTPRequestHandler):
+            def do_GET(self):
+                release.wait(10)
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+        self.addCleanup(release.set)
+        return Slow
+
+    def busy(self, address, count):
+        """Connections whose requests the server is working on."""
+        socks = [socket.create_connection(address, timeout=10) for _ in range(count)]
+        for s in socks:
+            self.addCleanup(s.close)
+            s.sendall(b"GET / HTTP/1.0\r\n\r\n")
+        return socks
+
+    def test_connections_over_the_limit_are_turned_away(self):
+        # The limit for all connections, then the one for each address.
+        for total, each in ((2, 10), (10, 2)):
+            with self.subTest(total=total, each=each), mock.patch.object(web, "MAX_CONNECTIONS", total), \
+                    mock.patch.object(web, "MAX_CONNECTIONS_PER_ADDRESS", each):
+                address = self.serve(self.slow_handler())
+                held = self.busy(address, 2)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    for _ in range(2):
+                        # Without sending a request, which the server would close on unread: on Windows the reset
+                        # that makes could throw away the answer before it's read.
+                        with socket.create_connection(address, timeout=10) as s:
+                            self.assertEqual(read_all(s), web._BUSY)
+                # Said once, not for every connection.
+                self.assertEqual(err.getvalue(), "crosstalk web: turned away connections from 127.0.0.1: too many "
+                                                 "at once\n")
+                # Once they're answered, there's room again.
+                self.release.set()
+                for s in held:
+                    self.assertTrue(read_all(s).startswith(b"HTTP/1.0 200 "))
+                deadline = time.monotonic() + 5
+                while True:
+                    with socket.create_connection(address, timeout=10) as s:
+                        s.sendall(b"GET / HTTP/1.0\r\n\r\n")
+                        data = read_all(s)
+                    if data.startswith(b"HTTP/1.0 200 ") or time.monotonic() > deadline:
+                        break
+                    time.sleep(0.05)  # the server counts a connection as ended just after closing it
+                self.assertTrue(data.startswith(b"HTTP/1.0 200 "), data)
+
+    def test_over_https_they_are_just_closed(self):
+        # Saying why would take a handshake.
+        cert, key, _ = tls_files(self.workdir())
+        with mock.patch.object(web, "MAX_CONNECTIONS_PER_ADDRESS", 1), contextlib.redirect_stderr(io.StringIO()):
+            address = self.serve(self.slow_handler(), web.TLS(cert, key))
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+            held = context.wrap_socket(socket.create_connection(address, timeout=10))
+            self.addCleanup(held.close)
+            held.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            with socket.create_connection(address, timeout=10) as s:
+                started = time.monotonic()
+                self.assertEqual(read_all(s), b"")
+                self.assertLess(time.monotonic() - started, 5)
+
+    def test_open_pages_are_capped(self):
+        store = Store(self.home)
+        web.set_password(store, PASSWORD)
+        app = web.WebApp(store, [], auth=WebAuth(web.web_file(store)))
+        address = self.serve(web.make_handler(app, loopback=True))
+        self.addCleanup(app.stop.set)  # ends the event streams, before the server stops
+        host = {"Host": f"127.0.0.1:{address[1]}"}
+        conn = http.client.HTTPConnection(*address, timeout=10)
+        conn.request("POST", "/login", body=urlencode({"password": PASSWORD}),
+                     headers={**host, "Content-Type": "application/x-www-form-urlencoded"})
+        r = conn.getresponse()
+        r.read()
+        conn.close()
+        cookie = {**host, "Cookie": r.getheader("Set-Cookie").split(";")[0]}
+        with mock.patch.object(web, "MAX_STREAMS", 1):
+            first = http.client.HTTPConnection(*address, timeout=10)
+            self.addCleanup(first.close)
+            first.request("GET", "/api/events", headers=cookie)
+            stream = first.getresponse()
+            self.assertEqual(stream.status, 200)
+            WebServer.next_event(stream, "hello")
+            second = http.client.HTTPConnection(*address, timeout=10)
+            second.request("GET", "/api/events", headers=cookie)
+            r = second.getresponse()
+            self.assertEqual((r.status, json.loads(r.read())), (503, {"error": "1 pages are open already; close one"}))
+            second.close()
+            # One that ends makes room for another.
+            app.stream_closed()
+            self.assertTrue(app.stream_opened())
+            self.assertFalse(app.stream_opened())
+
 if __name__ == "__main__":
     unittest.main()

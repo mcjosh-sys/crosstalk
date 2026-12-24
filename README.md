@@ -254,6 +254,8 @@ Who's a person and who's an agent is worked out from what runs crosstalk, not pr
 
 The web page needs a session cookie on every request. The cookie is a random token, and the store keeps only a hash of it, so reading `web.json` doesn't sign anyone in. Over HTTPS it's marked `Secure`, and only sign-ins made over HTTPS count. Cookies aren't kept apart by port, so a server on another port of the same host name can get it from the browser (see [HTTPS](#https)). Each session is checked against the store, so one that's signed out stops working at once, open pages included. The page refuses requests from other sites: it checks the `Origin` header on writes and sign-ins, and with `--host 127.0.0.1` the `Host` header too, which blocks DNS rebinding. It formats Markdown by building the page's elements itself and never reads message text as HTML, and it only links `http`, `https` and `mailto` addresses. Attached files are served only to a signed-in browser, under a sandboxing content policy with `nosniff`. PNG, JPEG, GIF and WebP images open in the browser, and so do text files, always as plain text (an HTML file shows its source). Anything else, SVG included, downloads instead of opening.
 
+Anyone who can reach the page's port can open connections to it, password or not, so it serves at most 128 at once, and 32 from one address, so that one device can't take them all. It also keeps at most 32 pages open at once. Past those limits it turns new ones away until some end, and the terminal running `crosstalk web` says so. A page that's turned away tries again by itself.
+
 ## Development
 
 ```sh
