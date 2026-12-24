@@ -64,6 +64,9 @@ MIN_PASSWORD = 8
 MAX_LOGIN_REQUEST = 4096
 SESSION_SECONDS = 30 * 24 * 3600  # a sign-in lasts this long, renewed while the page is used
 MAX_SESSIONS = 50  # sign-ins kept at once; past that, the ones that run out soonest end
+MAX_CONNECTIONS = 128  # connections served at once; more are turned away until some end
+MAX_CONNECTIONS_PER_ADDRESS = 32  # of those, from one address, so one device can't take them all
+MAX_STREAMS = 32  # open pages (event streams) at once; each reads the channels twice a second
 UNREADABLE = "web.json can't be read; fix it or run crosstalk web --set-password"
 LOGIN_ATTEMPTS = 5  # wrong passwords allowed from one address...
 LOGIN_WINDOW = 300  # ...in this many seconds
@@ -457,10 +460,14 @@ class WebApp:
         except Exception as e:  # presence is best effort
             print(f"crosstalk web: couldn't update presence: {e}", file=sys.stderr)
 
-    def stream_opened(self) -> None:
+    def stream_opened(self) -> bool:
+        """Count a new event stream, unless MAX_STREAMS are open already."""
         with self.lock:
+            if self.streams >= MAX_STREAMS:
+                return False
             self.streams += 1
         self.save()
+        return True
 
     def stream_closed(self) -> None:
         with self.lock:
@@ -1212,16 +1219,18 @@ def make_handler(app: WebApp, *, loopback: bool, secure: bool = False):
             self.wfile.flush()
 
         def _events(self) -> None:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Accel-Buffering", "no")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.close_connection = True
-            session = self._session_cookie()
-            app.stream_opened()
+            if not app.stream_opened():
+                # The page tries again a little later.
+                return self._fail(503, f"{MAX_STREAMS} pages are open already; close one")
             try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.close_connection = True
+                session = self._session_cookie()
                 # Tail every channel from its current end; the page loads the history
                 # it needs after "hello", so nothing falls in between.
                 tailers = {ch: Tailer(app.store, ch) for ch in app.current() if app.store.channel_exists(ch)}
@@ -1508,11 +1517,73 @@ def _redirect_to_https(sock, loopback: bool) -> None:
                   f"Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}").encode("latin-1"))
 
 
+_BUSY_TEXT = b"Too many connections; try again soon.\n"
+_BUSY = (b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\n"
+         b"Content-Length: %d\r\nRetry-After: 5\r\nConnection: close\r\n\r\n%s" % (len(_BUSY_TEXT), _BUSY_TEXT))
+
+
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64  # connections waiting to be accepted; socketserver's 5 drops a browser's bursts
     tls: TLS | None = None  # set to serve the page over HTTPS
     loopback = False
+
+    def __init__(self, *args, **kwargs):
+        self._open: dict = {}  # address -> connections from it being served
+        self._open_lock = threading.Lock()
+        self._turned_away: dict = {}  # address -> when that was last said
+        super().__init__(*args, **kwargs)
+
+    # Each connection gets a thread of its own, so without a limit, anyone who can reach the port could open
+    # enough of them to run the machine out of threads or files, without the password. Connections over the
+    # limit are turned away here, in the thread that accepts them, before they get a thread.
+
+    def process_request(self, request, client_address):
+        address = client_address[0]
+        with self._open_lock:
+            ok = (sum(self._open.values()) < MAX_CONNECTIONS
+                  and self._open.get(address, 0) < MAX_CONNECTIONS_PER_ADDRESS)
+            if ok:
+                self._open[address] = self._open.get(address, 0) + 1
+        if not ok:
+            return self._turn_away(request, address)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:  # its thread didn't start
+            self._ended(address)
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._ended(client_address[0])
+
+    def _ended(self, address: str) -> None:
+        with self._open_lock:
+            left = self._open.get(address, 0) - 1
+            if left > 0:
+                self._open[address] = left
+            else:
+                self._open.pop(address, None)
+
+    def _turn_away(self, sock, address: str) -> None:
+        now = time.monotonic()
+        if now - self._turned_away.get(address, now - 60) >= 60:  # said once a minute at most
+            self._turned_away = {a: t for a, t in self._turned_away.items() if now - t < 60}
+            self._turned_away[address] = now
+            print(f"crosstalk web: turned away connections from {address}: too many at once", file=sys.stderr,
+                  flush=True)
+        # Over plain HTTP, a 503 says why; it's short enough to go without waiting. Over HTTPS, saying anything
+        # would take a handshake, so the connection is just closed.
+        if self.tls is None:
+            try:
+                sock.setblocking(False)
+                sock.send(_BUSY)
+            except OSError:
+                pass
+        self.shutdown_request(sock)
 
     def finish_request(self, request, client_address):
         if self.tls is None:
