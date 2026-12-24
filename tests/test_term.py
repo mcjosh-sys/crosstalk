@@ -152,7 +152,7 @@ class WebTerminalTests(TerminalCase):
         i = self.until(b"\x1b[22;0t", i)
         i = self.until(b"\x1b]0;crosstalk web\x07", i)
         self.assertNotIn(b"correct horse", bytes(self.buf))  # not echoed
-        port = re.search(rb"http://127\.0\.0\.1:(\d+)/", bytes(self.buf)).group(1)
+        port, base = re.search(rb"http://127\.0\.0\.1:(\d+)(/[\w-]+/)", bytes(self.buf)).groups()
         conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=10)
         conn.request("POST", "/login", body="password=correct+horse",
                      headers={"Content-Type": "application/x-www-form-urlencoded"})
@@ -175,7 +175,7 @@ class WebTerminalTests(TerminalCase):
 
         # Reading them in the page clears the count.
         conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=10)
-        conn.request("POST", "/api/read", body=json.dumps({"channel": "proj", "upto": 2}),
+        conn.request("POST", base.decode() + "api/read", body=json.dumps({"channel": "proj", "upto": 2}),
                      headers={"Cookie": cookie, "Content-Type": "application/json"})
         self.assertEqual(conn.getresponse().status, 200)
         conn.close()

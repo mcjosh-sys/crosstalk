@@ -911,7 +911,7 @@ function lockOut() {
   box.append(logo, el("h2", null, "You're signed out"),
     el("p", null, "The sign-in ran out, or it was ended from another browser or a terminal."));
   const again = el("a", "btn primary", "Sign in again");
-  again.href = "/";
+  again.href = location.pathname;
   box.append(again);
   document.body.replaceChildren(box);
 }
@@ -1703,7 +1703,7 @@ function applyState(st) {
 let refreshTimer = null;
 function refreshState() {
   clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(() => { api("/api/state").then(applyState, () => { /* the stream catches up */ }); }, 350);
+  refreshTimer = setTimeout(() => { api("api/state").then(applyState, () => { /* the stream catches up */ }); }, 350);
 }
 
 // Keeps a message for its channel if that's loaded or loading. False only for a repeat.
@@ -1761,7 +1761,7 @@ async function loadChannel(ch) {
   S.msgs[ch] = [];
   S.ids[ch] = new Set();
   try {
-    const data = await api("/api/messages?channel=" + encodeURIComponent(ch) + "&limit=50");
+    const data = await api("api/messages?channel=" + encodeURIComponent(ch) + "&limit=50");
     if (gen !== S.gen) return; // the stream reconnected meanwhile and loads afresh
     // Messages that streamed in while this loaded go after the history.
     const top = data.messages.length ? data.messages[data.messages.length - 1].id : 0;
@@ -1794,7 +1794,7 @@ async function loadEarlier() {
   renderLogTop();
   const gen = S.gen;
   try {
-    const data = await api("/api/messages?channel=" + encodeURIComponent(ch) + "&limit=50&before=" + list[0].id);
+    const data = await api("api/messages?channel=" + encodeURIComponent(ch) + "&limit=50&before=" + list[0].id);
     if (ch !== S.cur || gen !== S.gen) return;
     const log = $("log");
     const height = log.scrollHeight;
@@ -1876,14 +1876,14 @@ async function markRead() {
   renderTitle();
   if (upto <= (S.readUpto[ch] || 0)) return;
   S.readUpto[ch] = upto;
-  try { await api("/api/read", { channel: ch, upto }); } catch (e) { /* retried on the next read */ }
+  try { await api("api/read", { channel: ch, upto }); } catch (e) { /* retried on the next read */ }
 }
 
 async function markAllRead() {
   for (const ch of S.channels) {
     const info = S.info[ch];
     if (!info || !info.last_id || (S.readUpto[ch] || 0) >= info.last_id) { S.unread[ch] = 0; S.mentions[ch] = 0; continue; }
-    try { await api("/api/read", { channel: ch, upto: info.last_id }); } catch (e) { continue; }
+    try { await api("api/read", { channel: ch, upto: info.last_id }); } catch (e) { continue; }
     S.readUpto[ch] = info.last_id;
     S.unread[ch] = 0;
     S.mentions[ch] = 0;
@@ -1913,7 +1913,7 @@ function setConn(kind, title) {
 function connect() {
   if (S.locked) return;
   setConn("warn", "Connecting");
-  const es = new EventSource("/api/events");
+  const es = new EventSource("api/events");
   S.es = es;
   es.addEventListener("hello", (ev) => {
     setConn("ok", "Connected");
@@ -1937,7 +1937,7 @@ function connect() {
     setConn(es.readyState === EventSource.CLOSED ? "bad" : "warn", "Reconnecting");
     if (es.readyState === EventSource.CLOSED) {
       // The browser gave up, maybe because the sign-in no longer works: check, then retry.
-      api("/api/state").then(() => setTimeout(connect, 2000), () => setTimeout(connect, 5000));
+      api("api/state").then(() => setTimeout(connect, 2000), () => setTimeout(connect, 5000));
     }
   };
 }
@@ -2045,7 +2045,7 @@ async function send() {
     const failed = files.filter((f) => f.error);
     if (failed.length) throw new Error(failed.length === 1 ? failed[0].name + " didn't upload" : failed.length + " files didn't upload");
     if (files.length) payload.files = files.map((f) => f.token);
-    const r = await api("/api/send", payload);
+    const r = await api("api/send", payload);
     clearInput();
     clearReply();
     clearPending(ch, files);
@@ -2103,7 +2103,7 @@ function upload(it) {
     const xhr = new XMLHttpRequest();
     const finish = () => { it.xhr = null; paintUpload(it); updateSend(); resolve(); };
     it.xhr = xhr;
-    xhr.open("POST", "/api/upload?name=" + encodeURIComponent(it.name));
+    xhr.open("POST", "api/upload?name=" + encodeURIComponent(it.name));
     xhr.setRequestHeader("Content-Type", it.file.type || "application/octet-stream");
     xhr.upload.onprogress = (e) => { if (e.lengthComputable) { it.progress = e.loaded / e.total; paintUpload(it); } };
     xhr.onload = () => {
@@ -2125,7 +2125,7 @@ function removeUpload(ch, it) {
   const i = items.indexOf(it);
   if (i !== -1) items.splice(i, 1);
   if (it.xhr) it.xhr.abort();
-  if (it.token) api("/api/discard", { uploads: [it.token] }).catch(() => { /* it expires on its own */ });
+  if (it.token) api("api/discard", { uploads: [it.token] }).catch(() => { /* it expires on its own */ });
   if (it.url) URL.revokeObjectURL(it.url);
   renderTray();
   updateSend();
@@ -2449,7 +2449,7 @@ function pick(i) {
 // ---- channel actions -------------------------------------------------------
 
 async function joinChannel(name) {
-  const st = await api("/api/join", { channel: name });
+  const st = await api("api/join", { channel: name });
   applyState(st);
   const want = name.trim().replace(/^#/, "").toLowerCase();
   const ch = S.channels.find((c) => c === want) || S.channels.find((c) => c === want.replace(/[^a-z0-9._-]+/g, "-")) || S.channels[S.channels.length - 1];
@@ -2468,7 +2468,7 @@ async function leaveChannel() {
   const ok = await dialog({ title: "Leave #" + ch + "?", body: "The page stops showing #" + ch + ". Agents in it stay, and you can open it again any time.", ok: "Leave", danger: true });
   if (!ok) return;
   try {
-    const st = await api("/api/leave", { channel: ch });
+    const st = await api("api/leave", { channel: ch });
     prefs.del("channel");
     S.cur = null;
     applyState(st);
@@ -2477,7 +2477,7 @@ async function leaveChannel() {
   }
 }
 async function setTopic(ch, text) {
-  const st = await api("/api/topic", { channel: ch, topic: text });
+  const st = await api("api/topic", { channel: ch, topic: text });
   applyState(st);
   toast(text.trim() ? "Topic updated" : "Topic cleared");
 }
@@ -2492,7 +2492,7 @@ async function editTopic() {
 }
 async function resume(ch) {
   try {
-    const st = await api("/api/resume", { channel: ch });
+    const st = await api("api/resume", { channel: ch });
     applyState(st);
     toast("Agents in #" + ch + " can wake each other again");
   } catch (e) {
@@ -2507,7 +2507,7 @@ async function addAgents(ch, names, btn) {
   let err = null;
   for (const n of names) {
     try {
-      st = await api("/api/add", { channel: ch, agent: n.replace(/^@/, "") });
+      st = await api("api/add", { channel: ch, agent: n.replace(/^@/, "") });
       (st.changed ? added : already).push(st.agent);
     } catch (e) { err = e; break; }
   }
@@ -2523,7 +2523,7 @@ async function removeAgents(ch, names) {
   let err = null;
   for (const n of names) {
     try {
-      st = await api("/api/remove", { channel: ch, agent: n.replace(/^@/, "") });
+      st = await api("api/remove", { channel: ch, agent: n.replace(/^@/, "") });
       if (st.changed) removed.push(st.agent);
     } catch (e) { err = e; break; }
   }
@@ -2555,12 +2555,12 @@ async function signOut(everywhere) {
     if (!ok) return;
   }
   try {
-    await api("/api/logout", everywhere ? { everywhere: true } : {});
+    await api("api/logout", everywhere ? { everywhere: true } : {});
   } catch (e) {
     // Signed out already if the server said so; otherwise this browser is still signed in.
     if (!S.locked) { toast("Couldn't sign out: " + e.message, "bad"); return; }
   }
-  location.replace("/");
+  location.replace(location.pathname);
 }
 function signOutMenu() {
   return [
@@ -2682,7 +2682,7 @@ function queueSearch() {
   const seq = ++P.seq;
   P.timer = setTimeout(async () => {
     try {
-      const r = await api("/api/search?q=" + encodeURIComponent(q));
+      const r = await api("api/search?q=" + encodeURIComponent(q));
       if (seq === P.seq && P.open) { P.results = r.results; renderPalette(); }
     } catch (e) {
       if (seq === P.seq && P.open) { P.results = []; renderPalette(); }
@@ -2934,6 +2934,7 @@ function wire() {
 }
 
 S.notify = prefs.get("notify") === "1";
+prefs.set("page", location.pathname);  // so typing just the host and port finds the page again (see login.html)
 wire();
 applyTheme();
 renderNotify();

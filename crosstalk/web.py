@@ -352,6 +352,22 @@ class WebAuth:
             return any([sessions.pop(k, None) is not None for k in keys])  # a list, so every one goes
         return self._update(end)
 
+    def page_key(self) -> str:
+        """The random part of the page's address, made the first time and kept in web.json,
+        so the address stays the same across restarts (see make_handler)."""
+        def valid(key) -> bool:
+            return isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]{16,64}", key) is not None
+
+        key = self._current().get("page")
+        if valid(key):
+            return key
+
+        def make(data, sessions, now):
+            if not valid(data.get("page")):
+                data["page"] = secrets.token_urlsafe(16)
+            return data["page"]
+        return self._update(make)
+
     def end_all_sessions(self) -> int:
         """End every session, keeping the password. Returns how many there were."""
         def end(data, sessions, now):
@@ -417,6 +433,7 @@ class WebApp:
         self.known = set(store.channel_names())
         for ch in self.channels:
             store.ensure_cursor(ch, self.ident.id)
+        self.base = f"/{auth.page_key()}/"  # where the page is: see make_handler
         self.page = Path(__file__).with_name("web.html").read_text("utf-8")
         self.login_page = Path(__file__).with_name("login.html").read_text("utf-8")
         # The terminal title names the session and counts unread messages from others,
@@ -702,7 +719,7 @@ class WebApp:
         out["for_me"] = not out["mine"] and is_addressed_to(m, self.ident.id, self.ident.name)
         if m.get("attachments"):
             out["attachments"] = [
-                dict(a, kind=kind(a), url=f"/api/files/{quote(m['channel'])}/{quote(a['file'])}")
+                dict(a, kind=kind(a), url=f"{self.base}api/files/{quote(m['channel'])}/{quote(a['file'])}")
                 for a in m["attachments"] if isinstance(a, dict) and isinstance(a.get("file"), str)
             ]
         return out
@@ -777,6 +794,20 @@ class WebApp:
 
 
 def make_handler(app: WebApp, *, loopback: bool, secure: bool = False):
+    """The page's request handler.
+
+    The page and its API are under a random path, app.base (/<key>/), and so is the session
+    cookie. Cookies aren't kept apart by port, so a cookie for / would also go to every other
+    server the browser opens on the same host name: a dev server on localhost:3000, say, which
+    could be a container or a sandboxed agent's that can't otherwise reach crosstalk, and could
+    then read and post as you. Under the random path, it goes only to this page.
+
+    / has the sign-in form. A browser that opened the page before remembers where it is (in
+    storage only pages on this origin can read) and goes on there; signing in at / sends a
+    new one there. Nothing at / gives the path away without the password.
+    """
+    base = app.base
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "crosstalk/" + __version__
         sys_version = ""
@@ -831,26 +862,41 @@ def make_handler(app: WebApp, *, loopback: bool, secure: bool = False):
 
         @property
         def plain_cookie_name(self) -> str:
-            return f"crosstalk_{self.server.server_address[1]}"
+            return f"crosstalk_session_{self.server.server_address[1]}"
 
         @property
         def cookie_name(self) -> str:
-            # Named after the port, as cookies aren't kept apart by port. Over HTTPS the cookie is Secure and has a
-            # name of its own: under the same name, the browser would turn down the plain HTTP one, so if the page
-            # went back to plain HTTP, signing in would fail without a word. __Host- means only an HTTPS page on
-            # this host name can set it.
-            return f"{'__Host-' if secure else ''}{self.plain_cookie_name}"
+            # Named after the port, so pages on other ports don't share it. Over HTTPS the cookie is Secure and has
+            # a name of its own: under the same name, the browser would turn down the plain HTTP one, so if the page
+            # went back to plain HTTP, signing in would fail without a word. __Secure- means only an HTTPS page can
+            # set it. (__Host- would also keep it to this host name, but needs Path=/.)
+            return f"{'__Secure-' if secure else ''}{self.plain_cookie_name}"
 
         def _cookie(self, value: str, max_age: int = SESSION_SECONDS) -> str:
-            return (f"{self.cookie_name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict"
+            return (f"{self.cookie_name}={value}; Path={base}; Max-Age={max_age}; HttpOnly; SameSite=Strict"
                     + ("; Secure" if secure else ""))
+
+        def _old_cookies(self) -> list:
+            """Set-Cookie headers that delete the cookies of before the random path, for / and so for every
+            server on this host name, if the browser sent any; their sessions end too."""
+            port = self.server.server_address[1]
+            names = {f"crosstalk_{port}": "", f"__Host-crosstalk_{port}": "; Secure"}
+            found = {name: self._session_cookie(name) for name in names}
+            found = {name: value for name, value in found.items() if value}
+            if not found:
+                return []
+            try:
+                app.auth.end_session(*found.values())
+            except (OSError, CrosstalkError):
+                pass  # their cookies go all the same
+            return [f"{name}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict{names[name]}" for name in found]
 
         def _set_cookies(self, value: str, max_age: int = SESSION_SECONDS) -> list:
             """Set-Cookie headers for the session cookie, and over HTTPS one that clears the plain
             HTTP cookie if the browser sent it."""
             headers = [self._cookie(value, max_age)]
             if secure and self._session_cookie(self.plain_cookie_name):
-                headers.append(f"{self.plain_cookie_name}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")
+                headers.append(f"{self.plain_cookie_name}=; Path={base}; Max-Age=0; HttpOnly; SameSite=Strict")
             return headers
 
         def _same_origin(self) -> bool:
@@ -869,6 +915,10 @@ def make_handler(app: WebApp, *, loopback: bool, secure: bool = False):
             headers = {"Content-Type": ctype, "Content-Length": str(len(body)), "Cache-Control": "no-store",
                        "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}
             headers.update(extra or {})
+            old = self._old_cookies()
+            if old:
+                ours = headers.get("Set-Cookie") or []
+                headers["Set-Cookie"] = ([ours] if isinstance(ours, str) else list(ours)) + old
             for k, v in headers.items():
                 for one in v if isinstance(v, list) else (v,):
                     self.send_header(k, one)
@@ -895,9 +945,14 @@ def make_handler(app: WebApp, *, loopback: bool, secure: bool = False):
                        {"Content-Security-Policy": csp, "X-Frame-Options": "DENY", **(extra or {})})
 
         def _login_page(self, code: int = 200, error: str = "", extra: dict | None = None) -> None:
+            """The sign-in form. Under the page's path, it signs in there and tells the browser where the page
+            is; anywhere else (/, say), it signs in at /, and sends a browser that knows where the page is on."""
             note = f'<p class="err" role="alert">{html.escape(error)}</p>' if error else ""
-            page = app.login_page.replace("{{ERROR}}", note)
-            csp = ("default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
+            here = base if self._under_page else ""
+            nonce = secrets.token_urlsafe(16)
+            page = (app.login_page.replace("{{ERROR}}", note).replace("{{NONCE}}", nonce)
+                    .replace("{{ACTION}}", f"{here or '/'}login").replace("{{HERE}}", json.dumps(here)))
+            csp = (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; img-src data:; "
                    "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
             # With no-referrer, browsers send "Origin: null" on the form's POST; same-origin
             # keeps the real origin there for the cross-site check.
@@ -907,30 +962,50 @@ def make_handler(app: WebApp, *, loopback: bool, secure: bool = False):
 
         # ---- routes ---------------------------------------------------------
 
+        _under_page = False  # whether the request is for something under the page's path
+
+        def _route(self) -> str:
+            """The request's path, as from the page's own: /api/state for /<key>/api/state. Paths outside the
+            page come back as they are, with _under_page False."""
+            path = urlsplit(self.path).path
+            self._under_page = path.startswith(base)
+            return "/" + path[len(base):] if self._under_page else path
+
         def do_GET(self):
             if not self._host_ok():
                 return self._fail(403, "unexpected Host header")
             url = urlsplit(self.path)
             query = parse_qs(url.query)
-            if url.path == "/":
+            path = self._route()
+            if not self._under_page:
+                if url.path == base[:-1]:  # without the slash, the page's own links would miss
+                    query_part = f"?{url.query}" if url.query else ""
+                    return self._send(308, b"", "text/plain", {"Location": base + query_part})
+                if url.path == "/login":
+                    return self._send(303, b"", "text/plain", {"Location": "/"})
+                if url.path.startswith("/api/"):
+                    return self._fail(401, "sign in first")  # a page from before the random path: it signs in again
+                # The sign-in form; anywhere but /, as from a page that's gone, it's a 404.
+                return self._login_page(200 if url.path == "/" else 404)
+            if path == "/":
                 return self._root()
-            if url.path == "/login":
-                return self._send(303, b"", "text/plain", {"Location": "/"})
-            if not url.path.startswith("/api/"):
+            if path == "/login":
+                return self._send(303, b"", "text/plain", {"Location": base})
+            if not path.startswith("/api/"):
                 return self._fail(404, "not found")
             if not self._signed_in():
                 return
             try:
-                if url.path == "/api/state":
+                if path == "/api/state":
                     return self._json(200, app.state())
-                if url.path == "/api/messages":
+                if path == "/api/messages":
                     return self._messages(query)
-                if url.path == "/api/search":
+                if path == "/api/search":
                     return self._search(query)
-                if url.path == "/api/events":
+                if path == "/api/events":
                     return self._events()
-                if url.path.startswith("/api/files/"):
-                    return self._file(url, query)
+                if path.startswith("/api/files/"):
+                    return self._file(path, query)
             except CrosstalkError as e:
                 return self._fail(400, str(e))
             return self._fail(404, "not found")
@@ -938,13 +1013,16 @@ def make_handler(app: WebApp, *, loopback: bool, secure: bool = False):
         def do_POST(self):
             if not self._host_ok():
                 return self._fail(403, "unexpected Host header")
-            if urlsplit(self.path).path == "/login":
+            path = self._route()
+            if path == "/login":  # at / or under the page's path
                 return self._login()
+            if not self._under_page:
+                return self._fail(401 if path.startswith("/api/") else 404, "sign in first")
             if not self._signed_in():
                 return
             if not self._same_origin():
                 return self._fail(403, "cross-site request")
-            if urlsplit(self.path).path == "/api/upload":
+            if path == "/api/upload":
                 return self._upload()
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if ctype != "application/json":
@@ -966,7 +1044,7 @@ def make_handler(app: WebApp, *, loopback: bool, secure: bool = False):
                      "/api/add": self._post_add, "/api/remove": self._post_remove,
                      "/api/topic": self._post_topic, "/api/resume": self._post_resume,
                      "/api/discard": self._post_discard,
-                     "/api/logout": self._post_logout}.get(urlsplit(self.path).path)
+                     "/api/logout": self._post_logout}.get(path)
             if route is None:
                 return self._fail(404, "not found")
             try:
@@ -1032,7 +1110,7 @@ def make_handler(app: WebApp, *, loopback: bool, secure: bool = False):
                                              f"minute{'s' if minutes != 1 else ''}.", {"Retry-After": str(wait)})
             if session is None:
                 return self._login_page(401, "Wrong password.")
-            self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": self._set_cookies(session)})
+            self._send(303, b"", "text/plain", {"Location": base, "Set-Cookie": self._set_cookies(session)})
 
         # ---- handlers -------------------------------------------------------
 
@@ -1114,10 +1192,10 @@ def make_handler(app: WebApp, *, loopback: bool, secure: bool = False):
                 return self._fail(400, str(e))
             self._json(200, up)
 
-        def _file(self, url, query) -> None:
+        def _file(self, path: str, query) -> None:
             """An attached file. Images and text show in the browser; anything else downloads.
             Each response is sandboxed, so a file can't run script on the page's origin."""
-            parts = url.path.split("/")
+            parts = path.split("/")
             if len(parts) != 5:
                 return self._fail(404, "no such file")
             ch, file = unquote(parts[3]), unquote(parts[4])
@@ -1670,7 +1748,7 @@ def serve_web(store: Store, channels: list, *, host: str = "0.0.0.0", port: int 
     shown = "localhost" if host in ("0.0.0.0", "::") else host
     if tls and host in ("0.0.0.0", "::"):
         shown = tls.url_host(host)  # one the page opens by without a warning about the name
-    url = f"{scheme}://{f'[{shown}]' if ':' in shown else shown}:{bound}/"
+    url = f"{scheme}://{f'[{shown}]' if ':' in shown else shown}:{bound}{app.base}"
     what = "every channel" if app.follow_all else ", ".join("#" + c for c in app.channels)
     print(f"crosstalk web: {url}", flush=True)
     print(f"  as {app.ident.id}, following {what}. Ctrl-C to stop.", flush=True)
@@ -1682,7 +1760,7 @@ def serve_web(store: Store, channels: list, *, host: str = "0.0.0.0", port: int 
     if not loopback:
         lan = lan_address() if host == "0.0.0.0" else None
         if lan:
-            print(f"  From other devices: {scheme}://{lan}:{bound}/", flush=True)
+            print(f"  From other devices: {scheme}://{lan}:{bound}{app.base}", flush=True)
         if tls:
             print("  Listening beyond this device: anyone on the network who has the password can read and "
                   "send. --host 127.0.0.1 keeps it to this device.", flush=True)
