@@ -67,6 +67,7 @@ MAX_SESSIONS = 50  # sign-ins kept at once; past that, the ones that run out soo
 MAX_CONNECTIONS = 128  # connections served at once; more are turned away until some end
 MAX_CONNECTIONS_PER_ADDRESS = 32  # of those, from one address, so one device can't take them all
 MAX_STREAMS = 32  # open pages (event streams) at once; each reads the channels twice a second
+STREAM_DEAD_SECONDS = 30  # an open page whose browser acknowledges nothing for this long is taken for gone
 UNREADABLE = "web.json can't be read; fix it or run crosstalk web --set-password"
 LOGIN_ATTEMPTS = 5  # wrong passwords allowed from one address...
 LOGIN_WINDOW = 300  # ...in this many seconds
@@ -81,6 +82,26 @@ def is_loopback(host: str) -> bool:
         return True
     address = _address(host)
     return address is not None and address.is_loopback
+
+
+def drop_when_unanswered(sock, seconds: int) -> bool:
+    """Have the system drop a connection once what's sent on it goes unacknowledged for this
+    long, as when a phone drops off Wi-Fi without closing it. Otherwise that's only noticed
+    when TCP gives up retrying, which takes about 15 minutes on Linux. Returns whether this
+    system lets it."""
+    if sys.platform == "darwin":
+        option, value = 0x80, seconds  # TCP_RXT_CONNDROPTIME, which the socket module doesn't name
+    elif sys.platform == "win32":
+        option, value = 5, seconds  # TCP_MAXRT, likewise
+    elif hasattr(socket, "TCP_USER_TIMEOUT"):  # Linux and Android, in milliseconds
+        option, value = socket.TCP_USER_TIMEOUT, seconds * 1000
+    else:
+        return False
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, option, value)
+    except OSError:
+        return False
+    return True
 
 
 def lan_address() -> str | None:
@@ -1300,6 +1321,10 @@ def make_handler(app: WebApp, *, loopback: bool, secure: bool = False):
             if not app.stream_opened():
                 # The page tries again a little later.
                 return self._fail(503, f"{MAX_STREAMS} pages are open already; close one")
+            # A state event goes out every STATE_SECONDS, so a browser that's gone stops acknowledging them, and
+            # the stream ends soon after, instead of holding its place (and showing the page as online) for
+            # many minutes.
+            drop_when_unanswered(self.connection, STREAM_DEAD_SECONDS)
             try:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
