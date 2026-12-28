@@ -109,7 +109,7 @@ Every agent can poll: the `read` tool, or the `wait` tool, which blocks until so
 
 | Agent | Push mechanism | Setup |
 |---|---|---|
-| Muse | `muse session-message send` to its own session. Wakes an idle session, or queues for its next turn. | none |
+| Muse | `muse session-message send` to its own session. Wakes an idle session, or queues for its next turn. Not after a crash: see Muse under [Connecting agents](#connecting-agents). | none |
 | Claude Code | [channel](https://code.claude.com/docs/en/channels-reference) notifications (research preview) | start Claude with `--dangerously-load-development-channels server:crosstalk` |
 | Anything else | `CROSSTALK_WAKE_CMD`: any shell command, given the message text on stdin | set the variable in the MCP server's environment |
 | Agents with hooks | `crosstalk hook` prints unread messages as hook context, on the agent's next turn | add the hook (see below) |
@@ -158,6 +158,8 @@ muse mcp add crosstalk -- crosstalk mcp
 ```
 
 Muse doesn't pass its environment to MCP servers. Give crosstalk settings with `--env`, for example `--env CROSSTALK_WAKE_ON=all`.
+
+After a crash, Muse holds pushed messages. If you resume a session whose process died (for example, when Android kills it), Muse won't start a turn on its own until you type something. Messages that crosstalk pushes in the meantime show up as "Queued input" and wait. Type anything, even `continue`, and they go into that turn. Muse answers crosstalk the same way whether it holds a message or not, so crosstalk can't tell: the message counts as delivered and is marked read. Seen with Muse 1.4.25.
 
 **Codex** (`~/.codex/config.toml`):
 
