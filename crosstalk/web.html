@@ -482,6 +482,14 @@ kbd {
 .mem .id { font-size: 14px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mem.off .id { color: var(--muted); }
 .mem .sub { font-size: 12px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 1px; }
+.mem .sub .role { color: var(--mention); font-weight: 650; }
+.mem-acts { display: flex; gap: 2px; flex: none; }
+/* With a mouse, the buttons show over the end of the row on hover, so they don't take the id's room. */
+@media (hover: hover) and (pointer: fine) {
+  .mem { position: relative; }
+  .mem-acts { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); padding-left: 6px; border-radius: 8px; background: var(--hover); }
+  .mem:not(:hover):not(:focus-within) .mem-acts { visibility: hidden; }
+}
 .mem .rm { opacity: 0; }
 .mem:hover .rm, .mem:focus-within .rm { opacity: 1; }
 .mem-empty, .mem-hint { color: var(--faint); font-size: 13px; padding: 4px 10px; margin: 0; }
@@ -524,7 +532,12 @@ mark { background: color-mix(in srgb, var(--mention) 28%, transparent); color: i
   width: 100%; height: 42px; margin-bottom: 16px; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 10px;
   background: var(--bg); color: var(--text); outline: none;
 }
-.dialog input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.dialog textarea {
+  display: block; width: 100%; min-height: 78px; margin-bottom: 16px; padding: 9px 12px; border: 1px solid var(--line-strong);
+  border-radius: 10px; background: var(--bg); color: var(--text); outline: none; resize: vertical; line-height: 1.45;
+}
+.dialog input:focus, .dialog textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.dlg-label { display: block; margin: 0 0 6px; font-size: 13px; font-weight: 650; color: var(--muted); }
 .dlg-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .menu { position: fixed; z-index: 60; min-width: 210px; max-width: calc(100vw - 16px); padding: 5px; background: var(--raised); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); }
 .menu-item {
@@ -678,7 +691,10 @@ mark { background: color-mix(in srgb, var(--mention) 28%, transparent); color: i
   <form id="dialogBox" class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlgTitle" novalidate>
     <h2 id="dlgTitle"></h2>
     <p id="dlgBody"></p>
+    <label id="dlgLabel" class="dlg-label" for="dlgInput" hidden></label>
     <input id="dlgInput" type="text" autocomplete="off" spellcheck="false" aria-labelledby="dlgTitle">
+    <label id="dlgLabel2" class="dlg-label" for="dlgInput2" hidden></label>
+    <textarea id="dlgInput2" rows="3" autocomplete="off" aria-labelledby="dlgLabel2" hidden></textarea>
     <div class="dlg-actions"><button id="dlgCancel" class="btn" type="button">Cancel</button><button id="dlgOk" class="btn primary" type="submit">OK</button></div>
   </form>
 </div>
@@ -747,6 +763,7 @@ const ICONS = {
   chevL: '<path d="m15 18-6-6 6-6"/>',
   chevR: '<path d="m9 18 6-6-6-6"/>',
   retry: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
+  tag: '<path d="M12.6 2.6A2 2 0 0 0 11.2 2H4a2 2 0 0 0-2 2v7.2a2 2 0 0 0 .6 1.4l8.7 8.7a2.4 2.4 0 0 0 3.4 0l6.6-6.6a2.4 2.4 0 0 0 0-3.4z"/><circle cx="7.5" cy="7.5" r="1.2" fill="currentColor"/>',
 };
 function icon(name, cls) {
   const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -1229,6 +1246,11 @@ function avatarStatus(c, size) {
 }
 function delivery(c) { return c.wake && c.wake !== "none" ? "live" : "polls"; }
 function membersOf(ch) { return S.clients.filter((c) => c.channels.includes(ch)); }
+// The role an agent holds in a channel: one given to its id wins over one given to its name.
+function roleOf(ch, c) {
+  const roles = (S.info[ch] || {}).roles || [];
+  return roles.find((r) => r.agent === c.id) || roles.find((r) => r.agent === c.name) || null;
+}
 
 // ---- rendering: sidebar and header ----------------------------------------
 
@@ -1378,15 +1400,20 @@ function memberRow(c, action) {
   nm.append(el("span", "id", c.id));
   if (c.me) nm.append(el("span", "chip you", "you"));
   else if (c.role === "agent") nm.append(el("span", "chip", c.agent && c.agent !== c.name ? c.agent : "agent"));
+  const job = S.cur && c.role === "agent" && c.channels.includes(S.cur) ? roleOf(S.cur, c) : null;
   const bits = [];
   if (!c.online) bits.push(c.last_seen ? "seen " + ago(c.last_seen) : "offline");
   else bits.push(c.role === "agent" ? delivery(c) : "via " + c.via);
   if (c.project) bits.push(c.project);
-  lines.append(nm, el("div", "sub", bits.join(" · ")));
+  const sub = el("div", "sub");
+  if (job) sub.append(el("span", "role", job.name), " · ");
+  sub.append(bits.join(" · "));
+  lines.append(nm, sub);
   row.append(lines);
   row.title = [
     c.id,
     c.role === "agent" ? (c.agent || "agent") + ", " + (delivery(c) === "live" ? "woken by " + c.wake : "reads when it checks (polls)") : "person, via " + c.via,
+    job ? "Role in #" + S.cur + ": " + job.name + (job.brief ? ": " + job.brief : "") : "",
     c.project,
     c.channels.length ? "In " + c.channels.map((x) => "#" + x).join(" ") : "",
   ].filter(Boolean).join("\n");
@@ -1402,9 +1429,13 @@ function memberRow(c, action) {
     b.addEventListener("click", () => addAgents(S.cur, [c.id], b));
     row.append(b);
   } else if (action === "remove") {
+    const r = iconBtn("tag", (job ? "Change the role of " : "Give a role to ") + c.id, "sm rm");
+    r.addEventListener("click", () => editRole(c));
     const b = iconBtn("userMinus", "Remove " + c.id + " from #" + S.cur, "sm rm");
     b.addEventListener("click", () => confirmRemove(c.id));
-    row.append(b);
+    const acts = el("div", "mem-acts");
+    acts.append(r, b);
+    row.append(acts);
   }
   return row;
 }
@@ -1484,12 +1515,14 @@ function msgMenu(m) {
   return items;
 }
 
-const EVENT_ICONS = { topic: "edit", resume: "play", add: "userPlus", remove: "userMinus" };
+const EVENT_ICONS = { topic: "edit", resume: "play", add: "userPlus", remove: "userMinus", role: "tag" };
 function eventText(m) {
   if (m.type === "topic") return m.body === "(topic cleared)" ? m.from + " cleared the topic" : m.from + " set the topic: " + (m.body || "");
   if (m.type === "resume") return m.from + " resumed automatic wake-ups";
   if (m.type === "add") return m.from + " added " + (m.body || "") + " to #" + m.channel;
   if (m.type === "remove") return m.from + " removed " + (m.body || "") + " from #" + m.channel;
+  if (m.type === "role" && !m.role_name) return m.from + " took away " + (m.body || "") + "'s role in #" + m.channel;
+  if (m.type === "role") return m.from + " gave " + (m.body || "") + " the role " + m.role_name + " in #" + m.channel + (m.brief ? ": " + m.brief : "");
   return m.body || "";
 }
 function eventNode(m) {
@@ -1504,6 +1537,10 @@ function eventNode(m) {
   else if (m.type === "resume") c.append(who, " resumed automatic wake-ups");
   else if (m.type === "add") c.append(who, " added ", el("b", null, m.body || ""));
   else if (m.type === "remove") c.append(who, " removed ", el("b", null, m.body || ""));
+  else if (m.type === "role" && m.role_name) {
+    c.append(who, " gave ", el("b", null, m.body || ""), " the role ", el("b", null, m.role_name));
+    if (m.brief) c.append(": ", el("i", null, m.brief));
+  } else if (m.type === "role") c.append(who, " took away ", el("b", null, m.body || ""), "'s role");
   else c.append(who, " " + (m.body || ""));
   const when = el("time", "when", shortTime(m.ts));
   when.title = fullTime(m.ts);
@@ -2312,6 +2349,7 @@ const COMMANDS = [
   { name: "topic", args: "text", desc: "Set the channel topic" },
   { name: "add", args: "agent…", desc: "Add agents to this channel" },
   { name: "remove", args: "agent…", desc: "Take agents out of this channel" },
+  { name: "role", args: "agent role brief", desc: "Give an agent a role here, or --clear it" },
   { name: "join", args: "channel", desc: "Open a channel, creating it if new" },
   { name: "leave", args: "", desc: "Leave this channel" },
   { name: "resume", args: "", desc: "Let agents wake each other again" },
@@ -2336,6 +2374,13 @@ async function command(text) {
       if (!words.length) throw new Error("Name the agents: /remove claude-7d8c");
       clearInput();
       await removeAgents(S.cur, words);
+    } else if (name === "role") {
+      clearInput();
+      const p = arg.match(/^@?(\S+)(?:\s+(\S+)(?:\s+([\s\S]+))?)?$/);
+      if (!p) setMembers(true);
+      else if (!p[2]) await editRoleOf(p[1].toLowerCase());
+      else if (p[2] === "--clear") await setRole(S.cur, p[1].toLowerCase(), "", "");
+      else await setRole(S.cur, p[1].toLowerCase(), p[2], p[3] || "");
     } else if (name === "join" || name === "open" || name === "c") {
       clearInput();
       if (arg) await joinChannel(arg); else newChannel();
@@ -2374,6 +2419,9 @@ function mentionOptions(q) {
   const names = {};
   for (const c of here) names[c.name] = (names[c.name] || 0) + 1;
   for (const n of Object.keys(names)) if (names[n] > 1) add({ value: n, glyph: "@", note: "every " + n });
+  const holders = new Map();
+  for (const r of (S.info[S.cur] || {}).roles || []) holders.set(r.name, (holders.get(r.name) || []).concat(r.agent));
+  for (const [n, who] of holders) add({ value: n, glyph: "@", note: "role · " + who.join(", ") });
   add({ value: "all", glyph: "@", note: "everyone in #" + S.cur });
   return out.filter((o) => o.value.startsWith(q) && o.value !== q);
 }
@@ -2395,6 +2443,17 @@ function suggest() {
       (adding ? c.online && !c.channels.includes(S.cur) : c.channels.includes(S.cur)));
     return showSuggest(pool.filter((c) => c.id !== q && (c.id.startsWith(q) || c.name.startsWith(q))).map((c) => ({
       kind: "agent", value: c.id + " ", label: c.id, client: c, note: adding ? "not in #" + S.cur : delivery(c), replace: m[2].length,
+    })));
+  }
+  if ((m = before.match(/^\/role\s+@?([\w.-]*)$/i))) {
+    // A role for a name covers every agent with it, later sessions too; one for an id, that session.
+    const q = m[1].toLowerCase();
+    const agents = membersOf(S.cur).filter((c) => c.role === "agent");
+    const list = [];
+    for (const n of [...new Set(agents.map((c) => c.name))]) list.push({ value: n, glyph: "@", note: "every " + n + " agent" });
+    for (const c of agents) list.push({ value: c.id, client: c, note: "this session only" });
+    return showSuggest(list.filter((o) => o.value !== q && o.value.startsWith(q)).map((o) => Object.assign(o, {
+      kind: "agent", label: o.value, value: o.value + " ", replace: m[1].length,
     })));
   }
   if ((m = before.match(/(?:^|[\s(\[{,;:])@([A-Za-z0-9._-]*)$/))) {
@@ -2536,6 +2595,46 @@ async function confirmRemove(id) {
   const ok = await dialog({ title: "Remove " + id + "?", body: "Messages in #" + ch + " stop reaching it. You can add it back any time.", ok: "Remove", danger: true });
   if (ok) await removeAgents(ch, [id]);
 }
+function rolesIn(ch) { return (S.info[ch] || {}).roles || []; }
+async function setRole(ch, key, role, brief) {
+  try {
+    const st = await api("api/role", { channel: ch, agent: key, role: role, brief: brief });
+    applyState(st);
+    const now = rolesIn(ch).find((r) => r.agent === st.agent);
+    if (!st.changed) toast(now ? st.agent + " is " + now.name + " in #" + ch + " already" : st.agent + " has no role in #" + ch);
+    else toast(now ? st.agent + " is now " + now.name + " in #" + ch : "Took away " + st.agent + "'s role");
+  } catch (e) {
+    toast(e.message, "bad");
+  }
+}
+// The role dialog for an agent named in /role: its id, or a name.
+async function editRoleOf(key) {
+  const agents = S.clients.filter((c) => c.role === "agent");
+  const c = agents.find((x) => x.id === key) || membersOf(S.cur).find((x) => x.role === "agent" && x.name === key) ||
+    agents.find((x) => x.name === key);
+  if (!c) { toast("No agent called " + key + " has connected", "bad"); return; }
+  await editRole(c, key);
+}
+async function editRole(c, given) {
+  const ch = S.cur;
+  if (!ch) return;
+  const cur = given ? rolesIn(ch).find((r) => r.agent === given) : roleOf(ch, c);
+  // A role given to the name follows the agent into its next sessions. With another agent of that
+  // name in the channel, it goes to this session alone, so the other one doesn't get it too.
+  const twin = membersOf(ch).some((o) => o.id !== c.id && o.role === "agent" && o.name === c.name);
+  const key = given || (cur ? cur.agent : twin ? c.id : c.name);
+  const whom = key === c.id ? "It's for " + c.id + " alone." : "It's for every " + c.name + " agent in #" + ch + ", in later sessions too.";
+  const v = await dialog({
+    title: (cur ? "Role of " : "Give a role to ") + key,
+    body: "The agent is told its role and the brief, and @role reaches it. " + whom + " Leave the role empty to take it away.",
+    input: { label: "Role", value: cur ? cur.name : "", placeholder: "reviewer", maxLength: 32 },
+    input2: { label: "Brief", value: cur ? cur.brief : "", placeholder: "What the role means, such as: Review Claude's pull requests. Don't merge.", maxLength: 500 },
+    ok: "Save",
+  });
+  if (v === null || (!v[0].trim() && !cur)) return;
+  if (cur && v[0].trim() === cur.name && v[1].trim() === cur.brief) return;
+  await setRole(ch, key, v[0], v[1]);
+}
 
 function channelMenu() {
   const ch = S.cur;
@@ -2633,11 +2732,23 @@ function dialog(o) {
     $("dlgBody").textContent = o.body || "";
     $("dlgBody").hidden = !o.body;
     const input = $("dlgInput");
+    const input2 = $("dlgInput2");
     input.hidden = !o.input;
+    $("dlgLabel").hidden = !(o.input && o.input.label);
     if (o.input) {
       input.value = o.input.value || "";
       input.placeholder = o.input.placeholder || "";
       input.maxLength = o.input.maxLength || 200;
+      $("dlgLabel").textContent = o.input.label || "";
+      input.setAttribute("aria-labelledby", o.input.label ? "dlgLabel" : "dlgTitle");
+    }
+    // A second field, for longer text; it gives the answer as [first, second].
+    input2.hidden = $("dlgLabel2").hidden = !o.input2;
+    if (o.input2) {
+      input2.value = o.input2.value || "";
+      input2.placeholder = o.input2.placeholder || "";
+      input2.maxLength = o.input2.maxLength || 500;
+      $("dlgLabel2").textContent = o.input2.label || "";
     }
     const ok = $("dlgOk");
     ok.textContent = o.ok || "OK";
@@ -2649,7 +2760,10 @@ function dialog(o) {
       $("dialogBox").onsubmit = null;
       resolve(v);
     };
-    $("dialogBox").onsubmit = (e) => { e.preventDefault(); done(o.input ? input.value : true); };
+    const answer = () => (o.input2 ? [input.value, input2.value] : o.input ? input.value : true);
+    $("dialogBox").onsubmit = (e) => { e.preventDefault(); done(answer()); };
+    // The text is kept on one line, so Enter saves here too.
+    input2.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); done(answer()); } };
     $("dlgCancel").onclick = () => done(null);
     ov.onclick = (e) => { if (e.target === ov) done(null); };
     S.closeDialog = () => done(null);

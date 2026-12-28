@@ -619,6 +619,42 @@ class WebTests(TempHome):
         status, err = w.json("POST", "/api/add", {"channel": "proj", "agent": "ghost"})
         self.assertIn("no agent called ghost", err["error"])
 
+    def test_roles(self):
+        self.cli("join", "proj", CROSSTALK_ID="bot-aaaa", CROSSTALK_NAME="bot", CROSSTALK_ROLE="agent")
+        w = self.start("proj")
+        conn, resp = w.events()
+        try:
+            w.next_event(resp, "hello")
+            status, st = w.json("POST", "/api/role", {"channel": "proj", "agent": "bot", "role": "Reviewer",
+                                                      "brief": "Review the PRs."})
+            self.assertEqual(status, 200, st)
+            self.assertEqual((st["agent"], st["changed"]), ("bot", True))
+            self.assertEqual(st["channels"][0]["roles"], [{"agent": "bot", "name": "reviewer", "brief": "Review the PRs."}])
+            m = w.next_event(resp, "msg")
+            self.assertEqual((m["type"], m["from"], m["body"], m["role_name"], m["brief"]),
+                             ("role", w.ident, "bot", "reviewer", "Review the PRs."))
+            status, st = w.json("POST", "/api/role", {"channel": "proj", "agent": "bot", "role": "reviewer",
+                                                      "brief": "Review the PRs."})
+            self.assertFalse(st["changed"])
+            status, err = w.json("POST", "/api/role", {"channel": "proj", "agent": "bot-aaaa", "role": ""})
+            self.assertEqual((status, err["error"]), (400, "bot-aaaa's role in #proj is given to bot; clear that one"))
+            for bad in ({"role": None}, {"role": 5}, {"role": "lead", "brief": ["x"]}):
+                status, err = w.json("POST", "/api/role", dict({"channel": "proj", "agent": "bot"}, **bad))
+                self.assertEqual(status, 400, bad)
+                self.assertRegex(err["error"], "must be text")
+            # An empty role takes it away.
+            status, st = w.json("POST", "/api/role", {"channel": "proj", "agent": "bot", "role": " "})
+            self.assertEqual((status, st["changed"], st["channels"][0]["roles"]), (200, True, []))
+            m = w.next_event(resp, "msg")
+            self.assertEqual((m["type"], m.get("role_name")), ("role", None))
+        finally:
+            conn.close()
+        status, err = w.json("POST", "/api/role", {"channel": "proj", "agent": w.ident, "role": "boss"})
+        self.assertEqual(status, 400)
+        self.assertIn("isn't an agent", err["error"])
+        status, err = w.json("POST", "/api/role", {"channel": "proj", "agent": "bot", "role": "all"})
+        self.assertIn("addresses everyone", err["error"])
+
     def test_search(self):
         store = Store(self.home)
         bot = {"id": "bot-aaaa", "name": "bot", "role": "agent"}

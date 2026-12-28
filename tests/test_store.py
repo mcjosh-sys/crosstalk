@@ -159,6 +159,88 @@ class StoreTests(TempHome):
         s.add_member("dev", B["id"], A)
         self.assertEqual([m["type"] for m in s.unread(B["id"], ["dev"])], ["add"])
 
+    def test_roles(self):
+        s = Store()
+        now = time.time()
+        for rec in ({"id": "muse-mmmm", "name": "muse", "role": "agent"},
+                    {"id": "claude-cccc", "name": "claude", "role": "agent"},
+                    {"id": "claude-dddd", "name": "claude", "role": "agent"}, A):
+            s.save_client(dict(rec, channels=["dev"], connected=True, last_seen=now))
+        # Given to a name, a role covers every agent with it. The name is tidied, the brief kept on one line.
+        ev = s.set_role("dev", "@Muse", "Code Reviewer", "  Review the\n PRs.  ", A)
+        self.assertEqual((ev["type"], ev["from"], ev["body"], ev["to"], ev["role_name"], ev["brief"]),
+                         ("role", A["id"], "muse", ["muse"], "code-reviewer", "Review the PRs."))
+        self.assertEqual(render_for_agent(ev, "muse-mmmm", "muse").split(": ", 1)[1],
+                         "alice-aaaa gave muse the role code-reviewer in #dev: Review the PRs.")
+        self.assertEqual(s.role_of("dev", "muse-mmmm", "muse")["name"], "code-reviewer")
+        self.assertIsNone(s.role_of("other", "muse-mmmm", "muse"))
+        # The same again changes nothing; a new brief does.
+        self.assertIsNone(s.set_role("dev", "muse", "code-reviewer", "Review the PRs.", A))
+        self.assertEqual(s.set_role("dev", "muse", "code-reviewer", "", A)["role_name"], "code-reviewer")
+        self.assertNotIn("brief", s.history("dev", 1)[0])
+        # Given to an id, a role is for that session only, and wins over one for its name.
+        s.set_role("dev", "claude", "builder", "", A)
+        s.set_role("dev", "claude-dddd", "tester", "Run the tests.", A)
+        self.assertEqual(s.role_of("dev", "claude-cccc", "claude")["name"], "builder")
+        self.assertEqual(s.role_of("dev", "claude-dddd", "claude"),
+                         {"name": "tester", "brief": "Run the tests.", "set_by": A["id"],
+                          "set_at": s.roles("dev")["claude-dddd"]["set_at"], "agent": "claude-dddd"})
+        self.assertEqual(s.client_roles(s.get_client("claude-dddd"))["dev"]["name"], "tester")
+        self.assertEqual(sorted(s.roles("dev")), ["claude", "claude-dddd", "muse"])
+        # Asked about by id, an agent has its name's role unless it has its own.
+        self.assertEqual(s.effective_role("dev", "claude-cccc")["agent"], "claude")
+        self.assertEqual(s.effective_role("dev", "claude-dddd")["name"], "tester")
+        self.assertIsNone(s.effective_role("dev", "nobody-1234"))
+
+        # @role and to: role bring in the holders, right after the role, which stays.
+        m = s.post("dev", A, "@code-reviewer have a look")
+        self.assertEqual(m["to"], ["code-reviewer", "muse"])
+        # claude-dddd has a role of its own, so the name's role reaches the other claude only.
+        m = s.post("dev", A, "go", to=["builder", "muse"])
+        self.assertEqual(m["to"], ["builder", "claude-cccc", "muse"])
+        self.assertEqual(s.post("dev", A, "@tester @claude-dddd")["to"], ["tester", "claude-dddd"])
+        # Only in the channel the role is in.
+        self.assertEqual(s.post("elsewhere", A, "@builder hi")["to"], ["builder"])
+
+        # Taking a role away; there's nothing to take a second time.
+        ev = s.set_role("dev", "claude-dddd", None, None, A)
+        self.assertEqual((ev["type"], ev["body"], ev["to"]), ("role", "claude-dddd", ["claude-dddd"]))
+        self.assertNotIn("role_name", ev)
+        self.assertEqual(render_for_agent(ev, "claude-dddd", "claude").split(": ", 1)[1],
+                         "alice-aaaa took away claude-dddd's role in #dev")
+        self.assertIsNone(s.set_role("dev", "claude-dddd", None, None, A))
+        self.assertIsNone(s.set_role("nowhere", "claude", None, None, A))
+        self.assertEqual(s.role_of("dev", "claude-dddd", "claude")["name"], "builder")
+        self.assertEqual(s.post("dev", A, "@builder hi")["to"], ["builder", "claude"])
+        # A role named like one of a client's ids still counts as a mention of its own.
+        s.set_role("dev", "muse", "claude-team", "", A)
+        self.assertEqual(s.post("dev", A, "@claude-team and @claude sync up")["to"], ["claude-team", "muse", "claude"])
+        self.assertEqual(s.post("dev", A, "@claude and @claude-team")["to"], ["claude", "claude-team", "muse"])
+
+    def test_role_mistakes(self):
+        s = Store()
+        now = time.time()
+        for rec in ({"id": "muse-mmmm", "name": "muse", "role": "agent"}, A):
+            s.save_client(dict(rec, channels=["dev"], connected=True, last_seen=now))
+        for agent, role, brief, error in [
+            ("nobody", "reviewer", "", "no agent called nobody has connected"),
+            ("alice", "reviewer", "", "alice isn't an agent; roles are for agents"),
+            ("muse", "  !! ", "", "give the role a name"),
+            ("muse", "all", "", "@all addresses everyone"),
+            ("muse", "Alice", "", r"alice is a client's name \(alice-aaaa\)"),
+            ("muse", "muse-mmmm", "", "muse-mmmm is a client's name"),
+            ("muse", "reviewer", "x" * 501, "keep the brief under 500 characters"),
+            ("", "reviewer", "", "name the agent"),
+            ("bad name!", "reviewer", "", "invalid agent"),
+        ]:
+            with self.assertRaisesRegex(CrosstalkError, error):
+                s.set_role("dev", agent, role, brief, A)
+        with self.assertRaisesRegex(CrosstalkError, "muse isn't in #deb; add it to the channel first"):
+            s.set_role("deb", "muse", "reviewer", "", A)
+        self.assertFalse(s.channel_exists("deb"))
+        self.assertEqual(s.roles("dev"), {})
+        self.assertFalse(s.channel_exists("dev"))  # nothing was made for a mistake
+
     def test_clear_keeps_numbering_and_tailer_follows(self):
         s = Store()
         for i in range(3):

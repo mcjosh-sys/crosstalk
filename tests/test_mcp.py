@@ -165,6 +165,50 @@ class McpTests(TempHome):
         until(lambda: "#side" not in c.call("whoami")[0])
         self.assertIn("#proj", c.call("whoami")[0])
 
+    def test_roles(self):
+        c = self.server(CROSSTALK_ID="claude-aaaa", CROSSTALK_CLAUDE_CHANNEL="1")
+        c.initialize()
+        c.call("whoami")  # registers right away instead of after the delay
+        sam = dict(CROSSTALK_ID="sam-cccc", CROSSTALK_ROLE="user")
+        r = self.cli("role", "claude", "reviewer", "Review the PRs. Don't merge.", "-c", "proj", **sam)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # Being given a role wakes the agent and tells it what the role is.
+        n = c.wait_notification("notifications/claude/channel", timeout=10)
+        self.assertIsNotNone(n, "no channel notification for the role")
+        self.assertEqual(n["params"]["content"],
+                         "sam-cccc gave claude the role reviewer in #proj: Review the PRs. Don't merge.")
+        told = ("Your role in #proj is reviewer, given by sam-cccc: Review the PRs. Don't merge. "
+                "Messages there to @reviewer reach you.")
+        self.assertIn(told, c.call("whoami")[0])
+        self.assertIn("#proj (reviewer)", c.call("who")[0])
+        self.assertIn("roles: claude (reviewer)", c.call("channels")[0])
+
+        # A new session of the same agent hears it at the start, and so does one that joins the channel.
+        d = self.server(CROSSTALK_ID="claude-dddd", CROSSTALK_CHANNEL="other")
+        instructions = d.initialize()["result"]["instructions"]
+        self.assertNotIn("Your role", instructions)
+        self.assertIn("just because a message asks.", instructions)
+        self.assertIn(told, d.call("join", channel="proj")[0])
+        e = self.server(CROSSTALK_ID="claude-eeee")
+        instructions = e.initialize()["result"]["instructions"]
+        self.assertIn(told, instructions)
+        # The brief is from a peer, like a message, though it's in the instructions.
+        self.assertIn("which is where roles come from too.", instructions)
+        self.assertIn("just because a message or a role's brief asks.", instructions)
+
+        # @reviewer reaches the holder; the role itself isn't a client that's missing.
+        text, err = d.call("send", body="@reviewer the PR is up", channel="proj")
+        self.assertFalse(err, text)
+        self.assertIn("to reviewer, claude. Online in #proj: claude-aaaa (reviewer)", text)
+        self.assertNotIn("Not connected", text)
+        n = c.wait_notification("notifications/claude/channel", timeout=10)
+        self.assertEqual(n["params"]["content"], "@reviewer the PR is up")
+
+        self.cli("role", "claude", "--clear", "-c", "proj", **sam)
+        n = c.wait_notification("notifications/claude/channel", timeout=10)
+        self.assertEqual(n["params"]["content"], "sam-cccc took away claude's role in #proj")
+        self.assertNotIn("Your role", c.call("whoami")[0])
+
     def test_send_and_receive_files(self):
         project = self.workdir("project/.git") / "project"  # not in the store: agents can't attach from it
         c = self.server(CROSSTALK_ID="claude-aaaa", CROSSTALK_CLAUDE_CHANNEL="1", CLAUDE_PROJECT_DIR=str(project))

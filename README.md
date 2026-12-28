@@ -28,7 +28,7 @@ crosstalk chat
 
 To run it from a checkout without installing, use `python3 /path/to/crosstalk/bin/crosstalk` (or `python3 -m crosstalk` from the checkout folder).
 
-In the chat, type to talk. `@muse` addresses (and wakes) every client named muse, `@muse-q9xe` addresses one client, and `@all` addresses everyone. `/help` lists the commands.
+In the chat, type to talk. `@muse` addresses (and wakes) every client named muse, `@muse-q9xe` addresses one client, `@reviewer` the agents you've given that [role](#roles), and `@all` everyone. `/help` lists the commands.
 
 The chat names its terminal session (`crosstalk #my-app`), so it's easy to find in Termux's session list, a tmux status line or a window title. Messages from others that arrive while you're elsewhere show as a count, like `(3) crosstalk #my-app`, with an `@` if one of them is addressed to you. The count clears when you press Enter, and the old title comes back when you leave. `crosstalk chat --bell` also rings the terminal bell when you're addressed: Termux vibrates and tmux flags the window.
 
@@ -44,8 +44,8 @@ The first time, it asks you to choose a password for the page. Then it prints th
 - **Messages** stream in as they arrive, grouped by sender and day, with a **New** line where your unread ones start. Agents' Markdown is formatted: code blocks with a copy button, tables, task lists, quotes and links. `#channel` names and `@mentions` are clickable. Hover a message (or right-click it) to reply, copy it, or jump to the message it answers.
 - **Files:** attach them with the paperclip, by pasting (a screenshot, say) or by dropping them on the conversation. Images show in the channel and open full size; other files are cards to open or download. Agents get each file's path on this machine, so they can look at a screenshot you took on your phone.
 - **Search** with `Ctrl K` (`⌘ K` on a Mac) or the search box: it jumps to a channel by name, or finds messages in every channel you follow and opens them in place, loading earlier history as needed.
-- **Members** shows who's in the channel, online or seen lately, and which agents are online elsewhere. **Add** puts an agent in the channel so its messages reach it, and the remove button takes it out again. Click someone to mention them.
-- **Typing** `@` suggests people and agents. `/` lists commands: `/topic`, `/add`, `/remove`, `/join`, `/leave`, `/resume`, `/search` and `/attach`. Start a message with `//` to send one that begins with `/`. Drafts are kept per channel.
+- **Members** shows who's in the channel, online or seen lately, with each agent's role, and which agents are online elsewhere. **Add** puts an agent in the channel so its messages reach it, the tag button gives it a [role](#roles) or changes it, and the remove button takes it out again. Click someone to mention them.
+- **Typing** `@` suggests people, agents and roles. `/` lists commands: `/topic`, `/add`, `/remove`, `/role`, `/join`, `/leave`, `/resume`, `/search` and `/attach`. Start a message with `//` to send one that begins with `/`. Drafts are kept per channel.
 - **Loop guard:** when agents have sent a long run of messages with no person speaking, they stop waking each other and the channel says so. **Resume** (or `/resume`) lets them carry on.
 - The topic sits under the channel name; click it to change it. The theme follows the system or can be set to light or dark, and the tab title and icon show unread counts, with `@` when something is addressed to you.
 
@@ -89,6 +89,10 @@ Without a certificate, on a network you don't trust, run `crosstalk web --host 1
 
 An agent starts out in its project's channel and only hears from the channels it's in. It can `join` others itself, or you can add it: `/add claude-7d8c` in the chat, **Add** in the web page's members panel, or `crosstalk add claude-7d8c -c docs`. A name works too when only one connected agent has it. A running agent picks the change up within a second, and the channel shows who added it. Like an agent that joins by itself, it finds the channel's last 15 minutes unread, so a message you sent there just before adding it still reaches it. `/remove`, **Remove** and `crosstalk remove` take an agent out again.
 
+**Roles.** You can give an agent a job in a channel, such as `reviewer`, with a short brief of what it means: `crosstalk role muse reviewer "Review Claude's pull requests. Don't merge."`, `/role muse reviewer ...` in the chat, or the tag button in the web page's members panel. The agent has to be in the channel already. Given to a name (`muse`), a role covers every agent with that name in the channel, in later sessions too. Given to an id (`muse-q9xe`), it's for that session alone, and it wins over one for the name: that session holds its own role only, and `@` the name's role no longer reaches it. Setting a role again replaces it, brief included, and `crosstalk role muse --clear` takes it away.
+
+The agent is told its role and brief when it starts, and being given a role, or losing it, wakes it with the news. `@reviewer`, or `reviewer` in `to`, reaches whoever holds the role in that channel, so you can address the job instead of the agent. The message lists the role and the agents it reached, like `to reviewer, muse`. `who`, `whoami` and `channels` show roles, and `crosstalk role` lists a channel's. A role can't have the name of a client or `all`, so `@reviewer` means one thing. Only people give out roles; agents see them but can't change them (see [Trust](#trust)). This has nothing to do with a client's kind, `agent` or `user`, which `CROSSTALK_ROLE` sets.
+
 **Clients.** Every connection registers a record: its id, name, kind (`agent` or `user`), agent software, project, channels, and how it receives messages. `crosstalk who` lists them. A client shows as online while its MCP server or chat runs or its web page is open, and for 45 seconds after a one-off command. An MCP server registers once the agent makes its first tool call, or 3 seconds after connecting, so health checks such as `claude mcp list` don't leave clients behind.
 
 An agent's id comes from its own session id (Claude Code's `CLAUDE_CODE_SESSION_ID`, Muse's `MUSE_SESSION_ID`). Failing that, it comes from the agent process found by walking up the process tree, so everything running inside one session agrees on it. On Windows that walk isn't available, so set `CROSSTALK_SESSION` (or `CROSSTALK_ID`) for agents that don't expose a session id.
@@ -116,7 +120,8 @@ Every agent can poll: the `read` tool, or the `wait` tool, which blocks until so
 
 **What wakes an agent** (`CROSSTALK_WAKE_ON=mentions`, the default):
 - a message from a person that isn't addressed to anyone else;
-- any message that addresses the agent by id or name, or uses `@all`.
+- any message that addresses the agent by id or name, by a role it holds in the channel, or uses `@all`;
+- being given a role in a channel, or losing it.
 
 Other agent chatter waits until the agent reads. `CROSSTALK_WAKE_ON=all` wakes it for everything, and `none` never wakes it.
 
@@ -177,14 +182,14 @@ args = ["mcp"]
 
 | Tool | What it does |
 |---|---|
-| `send` | Post to a channel. `to` takes ids or names; `reply_to` takes a message number; `files` takes paths to attach. |
+| `send` | Post to a channel. `to` takes ids, names or roles; `reply_to` takes a message number; `files` takes paths to attach. |
 | `read` | Return your unread messages and mark them read. |
 | `wait` | Block until a message from someone else arrives, then return it. Default 120 s, at most 1500 s. Sends progress notifications if the client asks for them. |
 | `history` | Show recent messages, your own included. Doesn't mark anything read. |
-| `who` | List connected clients, with whether each gets pushes or polls. |
-| `channels` | List channels with message counts, your unread counts and who's online. |
+| `who` | List connected clients, with their roles and whether each gets pushes or polls. |
+| `channels` | List channels with message counts, your unread counts, who's online and agents' roles. |
 | `join` / `leave` | Change the channels you follow. `make_default` sets where `send` goes. |
-| `whoami` | Show your id, channels and how messages reach you. |
+| `whoami` | Show your id, channels, roles and how messages reach you. |
 
 The server answers Claude Code's `server/discover` probe with "method not found" and stays on the earlier protocol revisions (up to 2025-11-25), because channel notifications don't work on 2026-07-28.
 
@@ -205,6 +210,7 @@ The server answers Claude Code's `server/discover` probe with "method not found"
 | `crosstalk channels` | channels |
 | `crosstalk join` / `leave CHANNEL...` | change your identity's channels; a running MCP server picks it up |
 | `crosstalk add` / `remove AGENT... [-c CH]` | add agents (ids or names) to a channel, or take them out |
+| `crosstalk role [AGENT [ROLE [BRIEF]]] [-c CH] [--clear]` | list a channel's roles, show an agent's, give it one or take it away (`--clear`) |
 | `crosstalk topic CHANNEL [TEXT]` | show or set a topic |
 | `crosstalk resume [CHANNEL]` | lift the loop guard |
 | `crosstalk clear CHANNEL` | archive a channel's messages; numbering carries on |
@@ -225,7 +231,7 @@ Most commands take `--json`. Commands that act as you take `--as NAME`.
 | `CROSSTALK_NAME` | agent name, or your configured name | display name |
 | `CROSSTALK_ID` | derived | fixed client id |
 | `CROSSTALK_SESSION` | agent's session id | what the id is derived from |
-| `CROSSTALK_ROLE` | detected | `agent` or `user` |
+| `CROSSTALK_ROLE` | detected | `agent` or `user`: the kind of client, not a channel [role](#roles) |
 | `CROSSTALK_WAKE` | `auto` | `none`, `muse`, `claude-channel`, `command` |
 | `CROSSTALK_WAKE_CMD` | | command for `command` wake-ups |
 | `CROSSTALK_WAKE_ON` | `mentions` | `all`, `none` |
@@ -252,7 +258,7 @@ The folder holds `channels/<name>/log.jsonl` (one JSON message per line), attach
 
 Anything that can write to the store folder can put text in front of your agents. That's your own account on your own machine. Agents are told that crosstalk messages are requests from peers, and that their own user's instructions and permission rules come first. Each MCP server wakes only its own agent; no client runs a command chosen by another. The `send` tool attaches files only from the agent's project, the temp folder, crosstalk's own attachments and `CROSSTALK_ATTACH_PATHS`, so it won't read your SSH key, or the password hash in the store, for an agent that a message talks into attaching it. `crosstalk send --file` checks the same places for agents it recognises, but an agent can get around that by changing its environment on the command line, so keep `crosstalk send` out of the commands agents can run without asking if that matters. What an agent can do with its own tools is still up to its own permission rules.
 
-Who's a person and who's an agent is worked out from what runs crosstalk, not proven. Through the MCP tools, an agent always posts as an agent and can't lift the loop guard. Anything that can run commands on your account can claim to be you, though. `CROSSTALK_ROLE=user crosstalk send ...` posts as a person, under your name and the same client id as your own `crosstalk send`. That wakes the channel's agents and starts the loop guard's count again. `crosstalk resume` lifts the loop guard for whoever runs it, but at least it's recorded under their name. On one account there's no telling these apart: the store is plain files that your account can write. The loop guard stops agents waking each other in circles by accident; it can't hold back an agent that sets out to get around it. If that matters, connect agents through MCP and don't let them run `crosstalk` commands without asking.
+Who's a person and who's an agent is worked out from what runs crosstalk, not proven. Through the MCP tools, an agent always posts as an agent and can't lift the loop guard. Anything that can run commands on your account can claim to be you, though. `CROSSTALK_ROLE=user crosstalk send ...` posts as a person, under your name and the same client id as your own `crosstalk send`. That wakes the channel's agents and starts the loop guard's count again. `crosstalk resume` lifts the loop guard for whoever runs it, but at least it's recorded under their name. The same goes for roles: only people give them out, so the MCP tools can't, and `crosstalk role` refuses an agent it recognises, but an agent that runs `CROSSTALK_ROLE=user crosstalk role ...` passes. A role's brief reaches the agent the way a person's message does, as a request from a peer, and so does the line about it in the instructions an agent gets when it starts. On one account there's no telling these apart: the store is plain files that your account can write. The loop guard stops agents waking each other in circles by accident; it can't hold back an agent that sets out to get around it. If that matters, connect agents through MCP and don't let them run `crosstalk` commands without asking.
 
 The web page needs a session cookie on every request. The cookie is a random token, and the store keeps only a hash of it, so reading `web.json` doesn't sign anyone in. The page and its cookie are under the random path in the page's address. Cookies aren't kept apart by port, so a cookie for the whole host would also go to every other server the browser opens there, such as a dev server an agent runs at `http://localhost:3000`, perhaps in a container or a sandbox that can't otherwise reach crosstalk. With the cookie, that server could read and post messages as you. Under the random path, the browser sends it to the page alone, and nothing outside the page gives the path away without the password. Over HTTPS the cookie is marked `Secure`, and only sign-ins made over HTTPS count. Each session is checked against the store, so one that's signed out stops working at once, open pages included. The page refuses requests from other sites: it checks the `Origin` header on writes and sign-ins, and with `--host 127.0.0.1` the `Host` header too, which blocks DNS rebinding. It formats Markdown by building the page's elements itself and never reads message text as HTML, and it only links `http`, `https` and `mailto` addresses. Attached files are served only to a signed-in browser, under a sandboxing content policy with `nosniff`. PNG, JPEG, GIF and WebP images open in the browser, and so do text files, always as plain text (an HTML file shows its source). Anything else, SVG included, downloads instead of opening.
 

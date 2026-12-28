@@ -41,7 +41,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from . import __version__
 from .files import MAX_FILES, TEXT_EXTS, describe, display_name, extension, human_size, image_info, kind, max_file_bytes
 from .identity import detect, hostname, project_dir
-from .store import HEARTBEAT_SECONDS, Store, Tailer, is_addressed_to, next_streak
+from .store import HEARTBEAT_SECONDS, Store, Tailer, holder_key, is_addressed_to, next_streak
 from .term import WEB_TITLE, TerminalTitle, counted
 from .util import CrosstalkError, FileLock, check_name, now_iso, read_json, slug, tilde, write_json_atomic
 from .wake import loop_limit
@@ -668,6 +668,23 @@ class WebApp:
         self.changed()
         return rec["id"], event is not None
 
+    def set_role(self, ch: str, agent, role, brief) -> tuple:
+        """Give an agent (an id or a name) a role in a channel, or take it away when the
+        role is empty. Returns the agent as given and whether anything changed."""
+        key = holder_key(agent)
+        if not isinstance(role, str):
+            raise CrosstalkError("role must be text, or empty to take the role away")
+        if brief is not None and not isinstance(brief, str):
+            raise CrosstalkError("brief must be text")
+        role, brief = role.strip(), brief or ""
+        event = self.store.set_role(ch, key, role or None, brief, self.ident.sender())
+        if not role and event is None:
+            entry = self.store.effective_role(ch, key)
+            if entry:
+                raise CrosstalkError(f"{key}'s role in #{ch} is given to {entry['agent']}; clear that one")
+        self.changed()
+        return key, event is not None
+
     # ---- terminal title -----------------------------------------------------
 
     def unseen(self) -> tuple:
@@ -748,9 +765,13 @@ class WebApp:
             exists = self.store.channel_exists(ch)
             unread, mentions, streak = self._tally(ch) if exists else (0, 0, 0)
             meta = self.store.channel_meta(ch) if exists else {}
+            roles = self.store.roles(ch) if exists else {}
             chans.append({
                 "name": ch,
                 "topic": meta.get("topic") or "",
+                # Each for an agent's id or its name; one for the id wins (see store.role_entry).
+                "roles": [{"agent": key, "name": r["name"], "brief": r.get("brief") or ""}
+                          for key, r in sorted(roles.items())],
                 "last_id": self.store.last_id(ch),
                 "read": self.store.get_cursor(ch, me) or 0,
                 "unread": unread,
@@ -1042,6 +1063,7 @@ def make_handler(app: WebApp, *, loopback: bool, secure: bool = False):
             route = {"/api/send": self._post_send, "/api/read": self._post_read,
                      "/api/join": self._post_join, "/api/leave": self._post_leave,
                      "/api/add": self._post_add, "/api/remove": self._post_remove,
+                     "/api/role": self._post_role,
                      "/api/topic": self._post_topic, "/api/resume": self._post_resume,
                      "/api/discard": self._post_discard,
                      "/api/logout": self._post_logout}.get(path)
@@ -1260,6 +1282,11 @@ def make_handler(app: WebApp, *, loopback: bool, secure: bool = False):
 
         def _post_remove(self, data: dict) -> None:
             agent, changed = app.set_member(self._channel(data.get("channel")), data.get("agent"), add=False)
+            self._json(200, dict(app.state(), agent=agent, changed=changed))
+
+        def _post_role(self, data: dict) -> None:
+            agent, changed = app.set_role(self._channel(data.get("channel")), data.get("agent"),
+                                          data.get("role"), data.get("brief"))
             self._json(200, dict(app.state(), agent=agent, changed=changed))
 
         def _post_topic(self, data: dict) -> None:

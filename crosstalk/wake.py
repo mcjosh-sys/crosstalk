@@ -51,15 +51,19 @@ def should_wake(m: dict, me_id: str, me_name: str, streak: int, *, policy: str |
     """Whether a new message is worth interrupting an agent for.
 
     By default: messages from a person that aren't addressed to someone else, and
-    messages that address this agent. After `limit` agent messages in a row without a
-    person speaking, agent messages stop waking anyone.
+    messages that address this agent. Of the events, only being given a role, or losing
+    it, wakes the agent. After `limit` agent messages in a row without a person
+    speaking, agent messages stop waking anyone.
     """
     policy = policy or wake_policy()
     limit = loop_limit() if limit is None else limit
-    if m.get("from") == me_id or m.get("type", "msg") != "msg" or policy == "none":
+    kind = m.get("type", "msg")
+    if m.get("from") == me_id or kind not in ("msg", "role") or policy == "none":
         return False
     if m.get("role") == "agent" and streak > limit:
         return False
+    if kind == "role":
+        return is_addressed_to(m, me_id, me_name)
     if policy == "all":
         return True
     if m.get("role") == "user" and not m.get("to"):
