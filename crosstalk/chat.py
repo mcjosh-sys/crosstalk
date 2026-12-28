@@ -8,16 +8,17 @@ import threading
 import time
 from pathlib import Path
 
-from .fmt import client_line, paint, render, unicode_ok, use_color
+from .fmt import client_line, paint, render, role_text, unicode_ok, use_color
 from .identity import detect, hostname, project_dir
-from .store import HEARTBEAT_SECONDS, Store, Tailer, is_addressed_to, next_streak
+from .store import HEARTBEAT_SECONDS, Store, Tailer, holder_key, is_addressed_to, next_streak
 from .term import TerminalTitle, chat_title
 from .util import CrosstalkError, check_name, now_iso, slug, tilde
 from .wake import loop_limit
 
 HELP = """\
 Type a message and press Enter to send it to the current channel.
-  @id or @name in the text addresses (and wakes) that client; @all addresses everyone.
+  @id or @name in the text addresses (and wakes) that client, @role the agents with that
+  role in the channel, and @all everyone.
 Commands:
   /to ID[,ID...] TEXT    send TEXT addressed to those clients
   /reply N TEXT          answer message N in the current channel (addresses its sender)
@@ -27,6 +28,10 @@ Commands:
   /leave CHANNEL         stop following a channel
   /add AGENT...          add agents (ids or names) to the current channel
   /remove AGENT...       take agents out of the current channel
+  /role [AGENT]          show the roles in the current channel, or one agent's
+  /role AGENT ROLE [BRIEF]
+                         give an agent (id or name) a role here, told to it; @ROLE reaches it
+  /role AGENT --clear    take an agent's role away
   /channels              list channels
   /who [CHANNEL]         who's connected
   /history [N]           show the last N messages of the current channel
@@ -317,14 +322,16 @@ class Chat:
                 meta = self.store.channel_meta(ch)
                 mark = "*" if ch in self.channels else " "
                 topic = f"  {meta.get('topic')}" if meta.get("topic") else ""
-                self.out.line(f" {mark} #{ch}  {self.store.last_id(ch)} msgs{topic}")
+                roles = ", ".join(f"{key} ({entry['name']})" for key, entry in sorted(self.store.roles(ch).items()))
+                roles = f"  roles: {roles}" if roles else ""
+                self.out.line(f" {mark} #{ch}  {self.store.last_id(ch)} msgs{roles}{topic}")
         elif cmd == "who":
             ch = self._channel(rest) if rest else None
             recs = [c for c in self.store.clients() if c["online"] and (ch is None or ch in (c.get("channels") or []))]
             if not recs:
                 self.note("-- nobody is connected")
             for c in sorted(recs, key=lambda c: c["id"]):
-                self.out.line("  " + client_line(c, self.ident.id))
+                self.out.line("  " + client_line(c, self.ident.id, self.store.client_roles(c)))
         elif cmd in ("history", "hist"):
             n = int(rest) if rest.isdigit() else 20
             for m in self.store.history(self.current, limit=n):
@@ -335,11 +342,39 @@ class Chat:
             else:
                 topic = self.store.channel_meta(self.current).get("topic")
                 self.note(f"-- #{self.current} topic: {topic}" if topic else f"-- #{self.current} has no topic")
+        elif cmd == "role":
+            self._role(rest)
         elif cmd == "resume":
             self.store.post(self.current, self.ident.sender(), "resumed automatic wake-ups", type="resume")
         else:
             raise CrosstalkError(f"unknown command /{cmd}; /help lists them")
         return True
+
+    def _role(self, rest: str) -> None:
+        ch = self.current
+        parts = rest.split(None, 2)
+        if not parts:
+            roles = self.store.roles(ch)
+            if not roles:
+                self.note(f"-- nobody has a role in #{ch}; /role AGENT ROLE [BRIEF] gives one")
+            for key, entry in sorted(roles.items()):
+                self.out.line(f"  {key}: {role_text(entry)}")
+            return
+        key = holder_key(parts[0])
+        if len(parts) == 1:
+            entry = self.store.effective_role(ch, key)
+            given = f" (given to {entry['agent']})" if entry and entry["agent"] != key else ""
+            self.note(f"-- {key} in #{ch}: {role_text(entry)}{given}" if entry else f"-- {key} has no role in #{ch}")
+        elif parts[1] == "--clear":
+            if len(parts) > 2:
+                raise CrosstalkError("usage: /role AGENT --clear")
+            if not self.store.set_role(ch, key, None, None, self.ident.sender()):
+                entry = self.store.effective_role(ch, key)
+                if entry:
+                    raise CrosstalkError(f"{key}'s role in #{ch} is given to {entry['agent']}; clear that one")
+                self.note(f"-- {key} has no role in #{ch}")
+        elif not self.store.set_role(ch, key, parts[1], parts[2] if len(parts) > 2 else "", self.ident.sender()):
+            self.note(f"-- {key} is {self.store.roles(ch)[key]['name']} in #{ch} already")
 
     # ---- main loop ----------------------------------------------------------
 
@@ -358,7 +393,7 @@ class Chat:
             self.show(m)
         self._presence()
         for c in sorted({c["id"]: c for c in self.present.values()}.values(), key=lambda c: c["id"]):
-            self.note("   " + client_line(c, self.ident.id))
+            self.note("   " + client_line(c, self.ident.id, self.store.client_roles(c)))
         poller = threading.Thread(target=self._poll, daemon=True)
         poller.start()
         try:

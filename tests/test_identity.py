@@ -112,6 +112,10 @@ class WakePolicyTests(unittest.TestCase):
         self.assertTrue(should_wake(self.msg(to=["all"]), me, name, 0))
         self.assertFalse(should_wake(self.msg(**{"from": me}, role="user"), me, name, 0))
         self.assertFalse(should_wake(self.msg(type="topic", role="user"), me, name, 0))
+        # Of the events, being given a role or losing it wakes the agent it's for.
+        self.assertTrue(should_wake(self.msg(type="role", role="user", to=["claude"]), me, name, 0))
+        self.assertFalse(should_wake(self.msg(type="role", role="user", to=["muse"]), me, name, 0))
+        self.assertFalse(should_wake(self.msg(type="role", role="user", to=["claude"]), me, name, 0, policy="none"))
 
     def test_loop_guard_only_mutes_agents(self):
         me, name = "claude-2vpz", "claude"

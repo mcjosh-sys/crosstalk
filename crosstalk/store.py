@@ -4,13 +4,18 @@ Layout under the data folder:
 
     config.json                 settings such as your display name
     clients/<client-id>.json    one record per client, refreshed while it is connected
-    channels/<name>/meta.json   topic, creation info, id offset after a clear
+    channels/<name>/meta.json   topic, agents' roles, creation info, id offset after a clear
     channels/<name>/log.jsonl   the messages, one JSON object per line, append-only
     channels/<name>/cursors/<client-id>   the last message id that client has seen
     channels/<name>/files/<id>-<name>     files attached to messages
     channels/<name>/.lock       serialises appends and cursor updates
 
 Message ids count up from 1 in each channel and survive `clear`.
+
+A role is a job a person gives an agent in one channel, such as "reviewer", with a short
+brief. It's kept in the channel's meta.json under "roles", keyed by the agent's client id
+(that session only) or its name (every agent with that name); one for the id wins. It has
+nothing to do with a client's "role" field, which says whether it's an agent or a person.
 """
 
 from __future__ import annotations
@@ -36,6 +41,7 @@ from .util import (
     now_iso,
     parse_iso,
     read_json,
+    slug,
     write_all,
     write_json_atomic,
 )
@@ -44,6 +50,8 @@ MAX_BODY = 64 * 1024
 HEARTBEAT_SECONDS = 15
 ONLINE_SECONDS = 45
 DEFAULT_BACKLOG_SECONDS = 15 * 60
+MAX_ROLE = 32
+MAX_BRIEF = 500
 
 # '@name' at the start of the text or after whitespace or opening punctuation, so
 # e-mail addresses don't count as mentions.
@@ -78,6 +86,39 @@ def normalize_recipients(values: Iterable | None) -> list:
 def is_addressed_to(msg: dict, client_id: str, name: str) -> bool:
     to = msg.get("to") or []
     return client_id in to or name in to or any(b in to for b in BROADCAST_NAMES)
+
+
+def holder_key(value) -> str:
+    """The agent a role is for, as given: a client id or a name, without the @."""
+    key = str(value or "").strip().lstrip("@").lower()
+    if not key:
+        raise CrosstalkError("name the agent: a client id like claude-7d8c, or a name like claude")
+    return check_name(key, "agent")
+
+
+def role_slug(value) -> str:
+    """A role's name as it's kept and addressed: lower case, with '-' for spaces."""
+    name = slug(str(value or ""), MAX_ROLE)
+    if not name:
+        raise CrosstalkError("give the role a name, like reviewer")
+    return name
+
+
+def clean_brief(value) -> str:
+    brief = " ".join(str(value or "").split())
+    if len(brief) > MAX_BRIEF:
+        raise CrosstalkError(f"keep the brief under {MAX_BRIEF} characters")
+    return brief
+
+
+def role_entry(roles: dict, client_id: str, name: str):
+    """The role a client holds, given a channel's roles, with "agent" saying whether it
+    was given to the client's id or its name. One for the id wins."""
+    for key in (client_id, name):
+        entry = roles.get(key) if key else None
+        if entry:
+            return dict(entry, agent=key)
+    return None
 
 
 def backlog_seconds() -> float:
@@ -194,6 +235,104 @@ class Store:
             write_json_atomic(d / "meta.json", meta)
         return self.post(channel, sender, topic.strip() or "(topic cleared)", type="topic")
 
+    # ---- roles --------------------------------------------------------------
+
+    def roles(self, channel: str) -> dict:
+        """The channel's roles: agent id or name -> {"name", "brief", "set_by", "set_at"}."""
+        if not isinstance(channel, str) or not NAME_RE.match(channel) or not self.channel_exists(channel):
+            return {}
+        roles = self.channel_meta(channel).get("roles")
+        if not isinstance(roles, dict):
+            return {}
+        return {k: v for k, v in roles.items() if isinstance(k, str) and NAME_RE.match(k)
+                and isinstance(v, dict) and isinstance(v.get("name"), str) and NAME_RE.match(v["name"])}
+
+    def role_of(self, channel: str, client_id: str, name: str):
+        """The role a client holds in a channel, or None. See role_entry."""
+        return role_entry(self.roles(channel), client_id, name)
+
+    def effective_role(self, channel: str, key: str):
+        """The role of the agent someone names by id or name: one given to that key, or for
+        an id, the one its name has."""
+        roles = self.roles(channel)
+        if key in roles:
+            return dict(roles[key], agent=key)
+        rec = self.get_client(key)
+        return role_entry(roles, key, rec.get("name") or "") if rec else None
+
+    def client_roles(self, rec: dict) -> dict:
+        """Channel -> role entry, for each channel the client is in where it has a role."""
+        out = {}
+        for ch in rec.get("channels") or []:
+            if isinstance(ch, str) and NAME_RE.match(ch):
+                entry = self.role_of(ch, rec.get("id", ""), rec.get("name") or "")
+                if entry:
+                    out[ch] = entry
+        return out
+
+    def _check_holder(self, key: str, channel: str) -> None:
+        """A role goes to an agent that's in the channel, so a typo in either doesn't make
+        one for nobody, or a channel nobody meant."""
+        known = [c for c in self.clients() if key in (c["id"], c.get("name"))]
+        if not known:
+            raise CrosstalkError(f"no agent called {key} has connected")
+        agents = [c for c in known if c.get("role") == "agent"]
+        if not agents:
+            raise CrosstalkError(f"{key} isn't an agent; roles are for agents")
+        if not any(channel in (c.get("channels") or []) for c in agents):
+            raise CrosstalkError(f"{key} isn't in #{channel}; add it to the channel first")
+
+    def _reach(self, roles: dict, key: str) -> list:
+        """Who a role given to `key` reaches. A name covers every agent with it, except
+        those with a role of their own for their id, which wins over it; with any of
+        those, it's the other agents' ids."""
+        own = [k for k in roles if k != key and self._name_of(k) == key]
+        if not own:
+            return [key]
+        return [c["id"] for c in self.clients()
+                if c.get("name") == key and c.get("role") == "agent" and c["id"] not in roles]
+
+    def _check_role_name(self, name: str) -> None:
+        """@role has to mean one thing, so a role can't be named like a client or @all."""
+        if name in BROADCAST_NAMES:
+            raise CrosstalkError(f"@{name} addresses everyone, so it can't be a role")
+        clash = next((c["id"] for c in self.clients() if name in (c["id"], c.get("name"))), None)
+        if clash:
+            raise CrosstalkError(f"{name} is a client's name ({clash}), so @{name} wouldn't mean one thing; "
+                                 "pick another name for the role")
+
+    def set_role(self, channel: str, agent: str, role: str | None, brief: str | None, by: dict):
+        """Give an agent a role in a channel, replacing any it had there, or with role None
+        take its role away. `agent` is a client id (that session only) or a name (every
+        agent with it). Returns the "role" event posted to the channel, addressed to the
+        agent, or None if nothing changed."""
+        key = holder_key(agent)
+        if role is None:
+            if key not in self.roles(channel):
+                return None
+            name = brief = None
+        else:
+            name, brief = role_slug(role), clean_brief(brief)
+            self._check_holder(key, channel)
+            self._check_role_name(name)
+        d = self.ensure_channel(channel, by=by["id"])
+        with FileLock(d / ".lock"):
+            meta = self.channel_meta(channel)
+            roles = dict(meta["roles"]) if isinstance(meta.get("roles"), dict) else {}
+            old = roles.get(key) if isinstance(roles.get(key), dict) else None
+            if name is None:
+                if old is None:
+                    return None
+                del roles[key]
+            elif old and old.get("name") == name and (old.get("brief") or "") == brief:
+                return None
+            else:
+                roles[key] = {"name": name, "brief": brief, "set_by": by["id"], "set_at": now_iso()}
+            meta["roles"] = roles
+            write_json_atomic(d / "meta.json", meta)
+        extra = dict({"role_name": name}, **({"brief": brief} if brief else {})) if name else None
+        return self.post(channel, by, key, type="role", to=self._reach(roles, key), extra=extra)
+
     def clear(self, channel: str) -> int:
         """Move the channel's messages to its archive folder. Numbering carries on."""
         d = self.channel_dir(channel)
@@ -216,10 +355,12 @@ class Store:
 
     def post(self, channel: str, sender: dict, body: str, *, type: str = "msg",
              to: Iterable | None = None, reply_to=None, files: Iterable | None = None,
-             move_files: bool = False) -> dict:
+             move_files: bool = False, extra: dict | None = None) -> dict:
         """Append a message. `files` are paths, or (path, name) pairs, to attach: they're
         copied into the channel's files folder (moved, with move_files). In a pair, the path
-        can be a file open for reading instead (see AttachPolicy.opened)."""
+        can be a file open for reading instead (see AttachPolicy.opened). A role among the
+        recipients brings in the agents that hold it there, listed after it. `extra` adds
+        fields of an event's own, without replacing any of the usual ones."""
         body = (body or "").rstrip()
         sources = [(_source(f[0]), f[1]) if isinstance(f, (tuple, list)) else (_source(f), None) for f in files or ()]
         if type == "msg" and not body.strip() and not sources:
@@ -234,9 +375,15 @@ class Store:
             check_source(src, name)
         recipients = normalize_recipients(to)
         if type == "msg":
-            for name in extract_mentions(body):
-                if not self._covered(name, recipients):
-                    recipients.append(name)
+            mentions = extract_mentions(body)
+            roles = self.roles(channel) if recipients or mentions else {}
+            # A role isn't a client, so it's kept out of working out whether a mention adds anyone.
+            role_names = {entry["name"] for entry in roles.values()}
+            for name in mentions:
+                if name in role_names or not self._covered(name, [r for r in recipients if r not in role_names]):
+                    if name not in recipients:
+                        recipients.append(name)
+            recipients = self._with_role_holders(roles, recipients)
         if reply_to is not None:
             try:
                 reply_to = int(reply_to)
@@ -266,6 +413,8 @@ class Store:
                     msg["reply_to"] = reply_to
                 if attachments:
                     msg["attachments"] = attachments
+                for k, v in (extra or {}).items():
+                    msg.setdefault(k, v)
                 self._append(d / "log.jsonl", msg)
         except BaseException:
             for a in attachments:
@@ -334,6 +483,20 @@ class Store:
         if any(self._name_of(r) == mention for r in recipients):
             return True
         return self._name_of(mention) in recipients
+
+    def _with_role_holders(self, roles: dict, recipients: list) -> list:
+        """The recipients, with the agents each role reaches right after the role (see
+        _reach). The role stays in the list, so the message keeps saying who it was for."""
+        if not roles or not recipients:
+            return recipients
+        out = []
+        for r in recipients:
+            if r not in out:
+                out.append(r)
+            for key, entry in sorted(roles.items()):
+                if entry["name"] == r:
+                    out.extend(x for x in self._reach(roles, key) if x not in out)
+        return out
 
     def _append(self, log: Path, msg: dict) -> None:
         line = (json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")

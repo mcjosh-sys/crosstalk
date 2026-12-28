@@ -75,7 +75,18 @@ def event_text(m: dict) -> str:
         return f"{m['from']} added {m.get('body', '')} to #{m.get('channel', '?')}"
     if kind == "remove":
         return f"{m['from']} removed {m.get('body', '')} from #{m.get('channel', '?')}"
+    if kind == "role":
+        who, ch = m.get("body", ""), m.get("channel", "?")
+        if not m.get("role_name"):
+            return f"{m['from']} took away {who}'s role in #{ch}"
+        text = f"{m['from']} gave {who} the role {m['role_name']} in #{ch}"
+        return text + (f": {m['brief']}" if m.get("brief") else "")
     return m.get("body", "")
+
+
+def role_text(entry: dict) -> str:
+    """A role and its brief on one line: 'reviewer: Review the PRs.'"""
+    return entry["name"] + (f": {entry['brief']}" if entry.get("brief") else "")
 
 
 def file_note(a: dict) -> str:
@@ -172,7 +183,9 @@ def wake_text(msgs: list, me_id: str, me_name: str, *, more: int = 0, via: str =
     return "\n".join(lines)
 
 
-def client_line(rec: dict, me: str | None = None) -> str:
+def client_line(rec: dict, me: str | None = None, roles: dict | None = None) -> str:
+    """One client for `who`. `roles` maps channels to the client's role there (see
+    Store.client_roles), shown after each channel."""
     status = "online" if rec.get("online") else "offline " + ago(time.time() - float(rec.get("last_seen", 0) or 0))
     bits = [rec.get("role", "?")]
     if rec.get("agent") and rec.get("agent") != rec.get("name"):
@@ -186,6 +199,7 @@ def client_line(rec: dict, me: str | None = None) -> str:
     if rec.get("role") == "agent" and via == "mcp":
         bits.append("push" if wake and wake != "none" else "polls")
     mine = " (you)" if rec.get("id") == me else ""
-    chans = " ".join("#" + c for c in rec.get("channels", []))
+    roles = roles or {}
+    chans = " ".join("#" + c + (f" ({roles[c]['name']})" if c in roles else "") for c in rec.get("channels", []))
     where = tilde(rec.get("project", "") or "")
     return f"{rec.get('id')}{mine}  {status}  [{', '.join(bits)}]  {chans}" + (f"  {where}" if where else "")

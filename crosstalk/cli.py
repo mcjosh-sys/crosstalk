@@ -12,9 +12,9 @@ from pathlib import Path
 
 from . import __version__
 from .files import MAX_FILES, AttachPolicy, human_size, project_root
-from .fmt import agent_batch, ago, client_line, paint, render, unicode_ok, use_color
+from .fmt import agent_batch, ago, client_line, paint, render, role_text, unicode_ok, use_color
 from .identity import default_channel, detect, hostname, project_dir
-from .store import Store, Tailer
+from .store import Store, Tailer, holder_key
 from .util import CrosstalkError, check_name, now_iso, slug, tilde
 
 EXIT_TIMEOUT = 3
@@ -251,15 +251,16 @@ def cmd_who(store: Store, args) -> int:
     recs = [c for c in store.clients()
             if (args.all or c["online"]) and (ch is None or ch in (c.get("channels") or []))]
     recs.sort(key=lambda c: (not c["online"], c["id"]))
+    roles = {c["id"]: store.client_roles(c) for c in recs}
     if args.json:
-        print(json.dumps(recs, ensure_ascii=False, indent=1))
+        print(json.dumps([dict(c, roles=roles[c["id"]]) for c in recs], ensure_ascii=False, indent=1))
         return 0
     if not recs:
         print("nobody is connected" + (f" to #{ch}" if ch else "") + (" (use --all to include offline)" if not args.all else ""),
               file=sys.stderr)
         return 0
     for c in recs:
-        print(client_line(c, ident.id))
+        print(client_line(c, ident.id, roles[c["id"]]))
     return 0
 
 
@@ -278,6 +279,7 @@ def cmd_channels(store: Store, args) -> int:
             "unread": len(store.unread(ident.id, [ch])) if store.get_cursor(ch, ident.id) is not None else None,
             "online": [c["id"] for c in online if ch in (c.get("channels") or [])],
             "topic": meta.get("topic", ""),
+            "roles": {key: entry["name"] for key, entry in sorted(store.roles(ch).items())},
         })
     if args.json:
         print(json.dumps(rows, ensure_ascii=False, indent=1))
@@ -294,6 +296,8 @@ def cmd_channels(store: Store, args) -> int:
         bits = [f"#{r['channel']}".ljust(width + 1), f"{r['messages']:>5} msgs", f"{when:>8}", unread]
         if r["online"]:
             bits.append("online: " + ", ".join(r["online"]))
+        if r["roles"]:
+            bits.append("roles: " + ", ".join(f"{key} ({name})" for key, name in r["roles"].items()))
         if r["topic"]:
             bits.append("topic: " + r["topic"])
         print("  ".join(b for b in bits if b))
@@ -371,6 +375,58 @@ def cmd_topic(store: Store, args) -> int:
     return 0
 
 
+def _no_role(store: Store, ch: str, key: str) -> str:
+    """Why there was no role to take away from `key`; an error when it has one through its name."""
+    entry = store.effective_role(ch, key)
+    if entry:
+        raise CrosstalkError(f"{key}'s role in #{ch} is given to {entry['agent']}; clear that one")
+    return f"{key} has no role in #{ch}"
+
+
+def cmd_role(store: Store, args) -> int:
+    ch = _channel(args.channel)
+    if args.clear and args.role:
+        raise CrosstalkError("give a role or --clear, not both")
+    if args.agent is None:
+        if args.clear:
+            raise CrosstalkError("name the agent whose role to take away")
+        roles = store.roles(ch)
+        if args.json:
+            print(json.dumps(roles, ensure_ascii=False, indent=1))
+        elif not roles:
+            print(f"nobody has a role in #{ch}", file=sys.stderr)
+        else:
+            width = max(len(key) for key in roles)
+            for key, entry in sorted(roles.items()):
+                print(f"{key.ljust(width)}  {role_text(entry)}")
+        return 0
+    key = holder_key(args.agent)
+    if not args.role and not args.clear:
+        entry = store.effective_role(ch, key)
+        if args.json:
+            print(json.dumps(entry, ensure_ascii=False, indent=1))
+        elif not entry:
+            print(f"{key} has no role in #{ch}")
+        else:
+            print(role_text(entry) + (f" (given to {entry['agent']})" if entry["agent"] != key else ""))
+        return 0
+    ident = _identity(store, args)
+    if ident.role == "agent":
+        raise CrosstalkError("only people give out roles; ask your user to run crosstalk role")
+    if args.clear:
+        event = store.set_role(ch, key, None, None, ident.sender())
+        line = f"took away {key}'s role in #{ch}" if event else _no_role(store, ch, key)
+    else:
+        event = store.set_role(ch, key, args.role, " ".join(args.brief), ident.sender())
+        name = store.roles(ch)[key]["name"]
+        line = f"{key} is now {name} in #{ch}; @{name} reaches it" if event else f"{key} is {name} in #{ch} already"
+    if args.json:
+        print(json.dumps(event, ensure_ascii=False))
+    else:
+        print(line)
+    return 0
+
+
 def cmd_resume(store: Store, args) -> int:
     ident = _identity(store, args)
     ch = _channel(args.channel)
@@ -404,6 +460,7 @@ def cmd_whoami(store: Store, args) -> int:
         "session": ident.session,
         "default_channel": default_channel(),
         "channels": (rec or {}).get("channels", []),
+        "roles": store.client_roles(rec or {"id": ident.id, "name": ident.name}),
         "registered_via": (rec or {}).get("via"),
         "store": str(store.root),
     }
@@ -411,6 +468,10 @@ def cmd_whoami(store: Store, args) -> int:
         print(json.dumps(info, ensure_ascii=False, indent=1))
     else:
         for k, v in info.items():
+            if k == "roles":
+                for ch, entry in v.items():
+                    print(f"role in #{ch}: {role_text(entry)}")
+                continue
             if isinstance(v, list):
                 v = ", ".join("#" + c for c in v) or "-"
             print(f"{k}: {v if v not in (None, '') else '-'}")
@@ -573,6 +634,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("channel")
     s.add_argument("text", nargs="*")
     s.set_defaults(func=cmd_topic)
+
+    s = sub.add_parser("role", parents=[who_as, js], help="show agents' roles in a channel, or give an agent one")
+    s.add_argument("agent", nargs="?", metavar="AGENT",
+                   help="a client id (that session only) or a name (every agent with it)")
+    s.add_argument("role", nargs="?", metavar="ROLE", help="the role, such as reviewer; @ROLE then reaches the agent")
+    s.add_argument("brief", nargs="*", metavar="BRIEF", help="what the role means; the agent is told")
+    s.add_argument("-c", "--channel", help="channel (default: this project's)")
+    s.add_argument("--clear", action="store_true", help="take the agent's role away")
+    s.set_defaults(func=cmd_role)
 
     s = sub.add_parser("resume", parents=[who_as], help="let agents wake each other again after the loop guard")
     s.add_argument("channel", nargs="?")

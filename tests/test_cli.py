@@ -215,6 +215,51 @@ class CliTests(TempHome):
         r = self.cli("whoami", "--json", CROSSTALK_ID="bot-bbbb", CROSSTALK_ROLE="agent")
         self.assertEqual(json.loads(r.stdout)["channels"], ["proj"])
 
+    def test_roles(self):
+        muse = dict(CROSSTALK_ID="muse-mmmm", CROSSTALK_NAME="muse", CROSSTALK_ROLE="agent")
+        sam = dict(CROSSTALK_ID="sam-aaaa", CROSSTALK_ROLE="user")
+        self.cli("join", "proj", **muse)
+        r = self.cli("role", "-c", "proj", **sam)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", "nobody has a role in #proj\n"))
+        r = self.cli("role", "muse", "Reviewer", "Review", "the PRs.", "-c", "proj", **sam)
+        self.assertEqual((r.returncode, r.stdout), (0, "muse is now reviewer in #proj; @reviewer reaches it\n"), r.stderr)
+        r = self.cli("role", "muse", "reviewer", "Review the PRs.", "-c", "proj", **sam)
+        self.assertEqual(r.stdout, "muse is reviewer in #proj already\n")
+        self.assertEqual(self.cli("role", "-c", "proj", **sam).stdout, "muse  reviewer: Review the PRs.\n")
+        self.assertEqual(self.cli("role", "@muse", "-c", "proj", **sam).stdout, "reviewer: Review the PRs.\n")
+        self.assertEqual(json.loads(self.cli("role", "-c", "proj", "--json", **sam).stdout)["muse"]["brief"],
+                         "Review the PRs.")
+        # Named by id, the agent has its name's role, and that's the one to clear.
+        self.assertEqual(self.cli("role", "muse-mmmm", "-c", "proj", **sam).stdout,
+                         "reviewer: Review the PRs. (given to muse)\n")
+        r = self.cli("role", "muse-mmmm", "--clear", "-c", "proj", **sam)
+        self.assertEqual((r.returncode, r.stderr),
+                         (2, "crosstalk: muse-mmmm's role in #proj is given to muse; clear that one\n"))
+        line = next(x for x in self.cli("channels", **sam).stdout.splitlines() if x.startswith("#proj "))
+        self.assertIn("roles: muse (reviewer)", line)
+        rows = json.loads(self.cli("channels", "--json", **sam).stdout)
+        self.assertEqual(next(r for r in rows if r["channel"] == "proj")["roles"], {"muse": "reviewer"})
+        line = next(x for x in self.cli("who", **sam).stdout.splitlines() if x.startswith("muse-mmmm  online"))
+        self.assertIn("]  #proj (reviewer)", line)
+        rec = next(c for c in json.loads(self.cli("who", "--json", **sam).stdout) if c["id"] == "muse-mmmm")
+        self.assertEqual(rec["roles"]["proj"]["name"], "reviewer")
+        self.assertIn("role in #proj: reviewer: Review the PRs.\n", self.cli("whoami", **muse).stdout)
+        self.assertIn("sam-aaaa gave muse the role reviewer in #proj: Review the PRs.",
+                      self.cli("read", "-c", "proj", **muse).stdout)
+        self.assertEqual(self.cli("send", "-c", "proj", "@reviewer have a look", **sam).stdout,
+                         "sent #proj 2 as sam-aaaa to reviewer, muse\n")
+
+        # Agents can see roles but not give them out.
+        r = self.cli("role", "muse", "boss", "-c", "proj", **muse)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("only people give out roles", r.stderr)
+        r = self.cli("role", "muse", "lead", "--clear", "-c", "proj", **sam)
+        self.assertIn("give a role or --clear, not both", r.stderr)
+        self.assertEqual(self.cli("role", "muse", "--clear", "-c", "proj", **sam).stdout,
+                         "took away muse's role in #proj\n")
+        self.assertEqual(self.cli("role", "muse", "--clear", "-c", "proj", **sam).stdout, "muse has no role in #proj\n")
+        self.assertEqual(self.cli("role", "muse", "-c", "proj", **sam).stdout, "muse has no role in #proj\n")
+
     def test_config_name(self):
         self.assertIn("name: sam", self.cli("config", "name", "Sam").stdout)
         r = self.cli("whoami", "--json", CROSSTALK_ROLE="user")
