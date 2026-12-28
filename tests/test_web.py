@@ -1479,7 +1479,8 @@ class ConnectionLimitTests(TempHome):
                 self.assertEqual(read_all(s), b"")
                 self.assertLess(time.monotonic() - started, 5)
 
-    def test_open_pages_are_capped(self):
+    def page(self):
+        """The page served in this process, signed in to: its app, address and request headers."""
         store = Store(self.home)
         web.set_password(store, PASSWORD)
         app = web.WebApp(store, [], auth=WebAuth(web.web_file(store)))
@@ -1492,7 +1493,10 @@ class ConnectionLimitTests(TempHome):
         r = conn.getresponse()
         r.read()
         conn.close()
-        cookie = {**host, "Cookie": r.getheader("Set-Cookie").split(";")[0]}
+        return app, address, {**host, "Cookie": r.getheader("Set-Cookie").split(";")[0]}
+
+    def test_open_pages_are_capped(self):
+        app, address, cookie = self.page()
         with mock.patch.object(web, "MAX_STREAMS", 1):
             first = http.client.HTTPConnection(*address, timeout=10)
             self.addCleanup(first.close)
@@ -1509,6 +1513,46 @@ class ConnectionLimitTests(TempHome):
             app.stream_closed()
             self.assertTrue(app.stream_opened())
             self.assertFalse(app.stream_opened())
+
+    def test_the_system_drops_connections_nobody_answers(self):
+        if not sys.platform.startswith(("linux", "android", "darwin", "win32")):
+            self.skipTest("no way to ask for it here")
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        client = socket.create_connection(listener.getsockname(), timeout=10)
+        self.addCleanup(client.close)
+        conn, _ = listener.accept()
+        self.addCleanup(conn.close)
+        self.assertTrue(web.drop_when_unanswered(conn, 45))
+        if sys.platform == "darwin":
+            option, value = 0x80, 45  # TCP_RXT_CONNDROPTIME, in seconds
+        elif sys.platform == "win32":
+            option, value = 5, 45  # TCP_MAXRT, in seconds
+        else:
+            option, value = socket.TCP_USER_TIMEOUT, 45_000  # in milliseconds
+        self.assertEqual(conn.getsockopt(socket.IPPROTO_TCP, option), value)
+        # Where it can't be had, the stream goes on without it.
+        refused = mock.Mock(**{"setsockopt.side_effect": OSError(22, "Invalid argument")})
+        self.assertFalse(web.drop_when_unanswered(refused, 45))
+
+    def test_open_pages_are_dropped_when_their_browser_stops_answering(self):
+        app, address, cookie = self.page()
+        with mock.patch.object(web, "drop_when_unanswered", wraps=web.drop_when_unanswered) as drop:
+            conn = http.client.HTTPConnection(*address, timeout=10)
+            self.addCleanup(conn.close)
+            conn.request("GET", app.base + "api/events", headers=cookie)
+            mine = conn.sock.getsockname()
+            stream = conn.getresponse()
+            self.assertEqual(stream.status, 200)
+            WebServer.next_event(stream, "hello")
+            drop.assert_called_once_with(mock.ANY, web.STREAM_DEAD_SECONDS)
+            sock = drop.call_args[0][0]
+            # The server's end of this very stream.
+            self.assertEqual(sock.getpeername(), mine)
+        # Soon enough after a browser goes that the page doesn't show as online for long: a state event
+        # goes out every STATE_SECONDS, and it's what goes unanswered.
+        self.assertLessEqual(web.STATE_SECONDS, web.STREAM_DEAD_SECONDS / 2)
+        self.assertLessEqual(web.STREAM_DEAD_SECONDS, 60)
 
 if __name__ == "__main__":
     unittest.main()
